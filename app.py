@@ -1,0 +1,450 @@
+import io
+import re
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+
+import pandas as pd
+import streamlit as st
+from supabase import create_client, Client
+from postgrest.exceptions import APIError
+
+st.set_page_config(
+    page_title="KM_GLOBALMICHA | Administración",
+    page_icon="🚙",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ---------------------------------------------------------------------
+# Configuración y seguridad
+# ---------------------------------------------------------------------
+REQUIRED_SECRETS = ["SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"]
+
+def get_secret(name: str, default=None):
+    try:
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
+
+def make_client(url: str, key: str) -> Client:
+    return create_client(url, key)
+
+def admin_client() -> Client:
+    return make_client(get_secret("SUPABASE_URL"), get_secret("SUPABASE_SERVICE_ROLE_KEY"))
+
+def login_client() -> Client:
+    return make_client(get_secret("SUPABASE_URL"), get_secret("SUPABASE_ANON_KEY"))
+
+def clear_session():
+    for key in ["authenticated", "user_id", "email", "profile", "admin_db"]:
+        st.session_state.pop(key, None)
+
+def login():
+    st.markdown("<div style='text-align:center;font-size:42px'>🚙</div>", unsafe_allow_html=True)
+    st.title("KM_GLOBALMICHA")
+    st.caption("Panel administrativo · Control de kilometraje")
+    with st.form("login_form"):
+        email = st.text_input("Correo electrónico", placeholder="administrador@empresa.com")
+        password = st.text_input("Contraseña", type="password")
+        submitted = st.form_submit_button("Ingresar", use_container_width=True)
+    if submitted:
+        if not email.strip() or not password:
+            st.error("Ingresa tu correo y contraseña.")
+            return
+        try:
+            auth = login_client()
+            result = auth.auth.sign_in_with_password({"email": email.strip(), "password": password})
+            user = result.user
+            if not user:
+                st.error("No se pudo validar el usuario.")
+                return
+            # La consulta se realiza con el JWT del usuario; RLS permite consultar su propio perfil.
+            profile_result = auth.table("perfiles").select("id,nombres_apellidos,rol,activo").eq("id", user.id).maybe_single().execute()
+            profile = profile_result.data
+            if not profile or not profile.get("activo") or profile.get("rol") != "administrador":
+                auth.auth.sign_out()
+                st.error("Tu cuenta no tiene permisos de administrador activos.")
+                return
+            st.session_state["authenticated"] = True
+            st.session_state["user_id"] = user.id
+            st.session_state["email"] = user.email or email.strip()
+            st.session_state["profile"] = profile
+            st.session_state["admin_db"] = admin_client()
+            st.rerun()
+        except Exception as exc:
+            st.error(f"No se pudo iniciar sesión. Verifica tus credenciales y la configuración. Detalle: {exc}")
+
+for secret in REQUIRED_SECRETS:
+    if not get_secret(secret):
+        st.error(f"Falta configurar `{secret}` en Streamlit Cloud → Settings → Secrets.")
+        st.stop()
+
+if not st.session_state.get("authenticated"):
+    login()
+    st.stop()
+
+db: Client = st.session_state["admin_db"]
+profile = st.session_state.get("profile", {})
+admin_name = profile.get("nombres_apellidos") or st.session_state.get("email", "Administrador")
+
+# ---------------------------------------------------------------------
+# Utilidades
+# ---------------------------------------------------------------------
+RECORRIDO_FIELDS = [
+    "id", "clave_idempotencia", "fecha", "placa", "km_inicial", "km_final",
+    "total_recorrido", "estado", "nom_personal", "celular", "cuadrilla", "item",
+    "unidad_negocio", "servicio_electrico", "ceco", "foto_km_inicial_url",
+    "foto_km_final_url", "ubicacion_inicial", "ubicacion_final", "observacion",
+    "marcador_sincronizacion", "comb_gln", "lubr_gl_ns", "descripcion_actividad",
+    "contrato", "exportado_controlperdidas", "exportado_at", "created_at", "updated_at",
+]
+EDITABLE_FIELDS = [
+    "fecha", "placa", "km_inicial", "km_final", "nom_personal", "celular",
+    "cuadrilla", "item", "unidad_negocio", "servicio_electrico", "ceco",
+    "observacion", "comb_gln", "lubr_gl_ns", "descripcion_actividad", "contrato",
+    "foto_km_inicial_url", "foto_km_final_url",
+]
+FIELD_LABELS = {
+    "fecha": "Fecha", "placa": "Placa", "km_inicial": "KM inicial",
+    "km_final": "KM final", "nom_personal": "Técnico", "celular": "Celular",
+    "cuadrilla": "Cuadrilla", "item": "Ítem", "unidad_negocio": "UUNN",
+    "servicio_electrico": "Servicio eléctrico", "ceco": "Centro de costos",
+    "observacion": "Observaciones", "comb_gln": "Combustible (GLN)",
+    "lubr_gl_ns": "Lubricante", "descripcion_actividad": "Actividad",
+    "contrato": "Contrato", "foto_km_inicial_url": "URL foto KM inicial",
+    "foto_km_final_url": "URL foto KM final",
+}
+
+def fetch_all(table: str, columns: str = "*", filters=None, order="created_at", desc=True, page_size=1000):
+    rows = []
+    start = 0
+    while True:
+        q = db.table(table).select(columns)
+        for method, args in (filters or []):
+            q = getattr(q, method)(*args)
+        q = q.order(order, desc=desc).range(start, start + page_size - 1)
+        response = q.execute()
+        batch = response.data or []
+        rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        start += page_size
+    return rows
+
+def fmt_num(v):
+    if v is None or v == "":
+        return "—"
+    try:
+        return f"{float(v):,.2f}".rstrip("0").rstrip(".")
+    except Exception:
+        return str(v)
+
+def normalize_plate(value):
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+def validate_record(payload):
+    if not payload.get("fecha") or not payload.get("placa"):
+        return "La fecha y la placa son obligatorias."
+    try:
+        ki = Decimal(str(payload["km_inicial"]))
+        if ki < 0:
+            return "El KM inicial no puede ser negativo."
+        kf_raw = payload.get("km_final")
+        if kf_raw not in (None, ""):
+            kf = Decimal(str(kf_raw))
+            if kf < ki:
+                return "El KM final no puede ser menor que el KM inicial."
+    except (InvalidOperation, TypeError):
+        return "Los kilometrajes deben ser valores numéricos válidos."
+    return None
+
+def cloudinary_upload(uploaded_file, plate, kind):
+    cloud = get_secret("CLOUDINARY_CLOUD_NAME")
+    api_key = get_secret("CLOUDINARY_API_KEY")
+    api_secret = get_secret("CLOUDINARY_API_SECRET")
+    if not all([cloud, api_key, api_secret]):
+        raise RuntimeError("Configura CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY y CLOUDINARY_API_SECRET en Streamlit Secrets.")
+    import hashlib
+    import requests
+    timestamp = int(datetime.utcnow().timestamp())
+    safe_plate = normalize_plate(plate) or "SIN_PLACA"
+    public_id = f"KM_GLOBALMICHA_ADMIN/{safe_plate}/{kind}_{timestamp}"
+    params = f"public_id={public_id}&timestamp={timestamp}"
+    signature = hashlib.sha1((params + api_secret).encode("utf-8")).hexdigest()
+    response = requests.post(
+        f"https://api.cloudinary.com/v1_1/{cloud}/image/upload",
+        data={"public_id": public_id, "timestamp": timestamp, "api_key": api_key, "signature": signature},
+        files={"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type or "image/jpeg")},
+        timeout=60,
+    )
+    response.raise_for_status()
+    return response.json()["secure_url"]
+
+def show_photo(label, url):
+    if url and str(url).startswith("https://"):
+        st.markdown(f"**{label}**")
+        st.image(url, use_container_width=True)
+        st.link_button("Abrir fotografía original", url)
+    else:
+        st.caption(f"{label}: sin fotografía registrada.")
+
+# ---------------------------------------------------------------------
+# Navegación
+# ---------------------------------------------------------------------
+with st.sidebar:
+    st.markdown("## 🚙 KM_GLOBALMICHA")
+    st.caption("Administración")
+    st.write(f"**{admin_name}**")
+    st.caption(st.session_state.get("email", ""))
+    page = st.radio(
+        "Módulos",
+        ["Dashboard", "Recorridos", "Vehículos", "Asignaciones", "Auditoría"],
+        label_visibility="collapsed",
+    )
+    st.divider()
+    if st.button("Cerrar sesión", use_container_width=True):
+        clear_session()
+        st.rerun()
+
+st.title(page)
+
+# ---------------------------------------------------------------------
+# Dashboard
+# ---------------------------------------------------------------------
+if page == "Dashboard":
+    try:
+        all_rows = fetch_all("recorridos", "id,estado,fecha,placa,km_inicial,km_final,total_recorrido,exportado_controlperdidas")
+        vehicles = fetch_all("vehiculos_activos", "id,activo")
+        pending = [r for r in all_rows if r.get("estado") == "pendiente"]
+        completed = [r for r in all_rows if r.get("estado") == "completado"]
+        not_exported = [r for r in completed if not r.get("exportado_controlperdidas")]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Total recorridos", f"{len(all_rows):,}")
+        c2.metric("Pendientes", f"{len(pending):,}")
+        c3.metric("Completados", f"{len(completed):,}")
+        c4.metric("Vehículos activos", f"{sum(1 for v in vehicles if v.get('activo')):,}")
+        st.subheader("Actividad reciente")
+        recent = sorted(all_rows, key=lambda x: str(x.get("created_at") or ""), reverse=True)[:12]
+        if recent:
+            df = pd.DataFrame([{
+                "Fecha": r.get("fecha"), "Placa": r.get("placa"),
+                "Técnico": r.get("nom_personal"), "KM inicial": r.get("km_inicial"),
+                "KM final": r.get("km_final"), "Recorrido": r.get("total_recorrido"),
+                "Estado": r.get("estado"), "Exportado": "Sí" if r.get("exportado_controlperdidas") else "No",
+            } for r in recent])
+            st.dataframe(df, use_container_width=True, hide_index=True)
+        else:
+            st.info("Todavía no hay recorridos registrados.")
+        st.caption(f"Completados pendientes de exportación a ControlPerdidas: {len(not_exported)}")
+    except Exception as exc:
+        st.error(f"No se pudo cargar el dashboard: {exc}")
+
+# ---------------------------------------------------------------------
+# Recorridos
+# ---------------------------------------------------------------------
+elif page == "Recorridos":
+    try:
+        rows = fetch_all("recorridos", "*", order="fecha")
+        if not rows:
+            st.info("No hay recorridos registrados.")
+            st.stop()
+        df0 = pd.DataFrame(rows)
+        f1, f2, f3, f4 = st.columns([1.2, 1, 1, 1])
+        search = f1.text_input("Buscar correlativo, placa o técnico", placeholder="Placa / nombre / ID")
+        states = sorted([x for x in df0["estado"].dropna().unique().tolist()])
+        state_filter = f2.selectbox("Estado", ["Todos"] + states)
+        plates = sorted([x for x in df0["placa"].dropna().unique().tolist()])
+        plate_filter = f3.selectbox("Placa", ["Todas"] + plates)
+        export_filter = f4.selectbox("Exportación", ["Todas", "Pendiente de exportar", "Exportado"])
+        valid_dates = pd.to_datetime(df0["fecha"], errors="coerce").dropna()
+        min_date = valid_dates.min().date() if not valid_dates.empty else date.today()
+        max_date = valid_dates.max().date() if not valid_dates.empty else date.today()
+        d1, d2 = st.columns(2)
+        date_from = d1.date_input("Desde", value=min_date)
+        date_to = d2.date_input("Hasta", value=max_date)
+        filtered = df0.copy()
+        parsed_dates = pd.to_datetime(filtered["fecha"], errors="coerce").dt.date
+        filtered = filtered[(parsed_dates >= date_from) & (parsed_dates <= date_to)]
+        if search.strip():
+            term = search.strip().lower()
+            mask = (
+                filtered["placa"].fillna("").astype(str).str.lower().str.contains(term, regex=False)
+                | filtered["nom_personal"].fillna("").astype(str).str.lower().str.contains(term, regex=False)
+                | filtered["id"].fillna("").astype(str).str.lower().str.contains(term, regex=False)
+                | filtered["clave_idempotencia"].fillna("").astype(str).str.lower().str.contains(term, regex=False)
+            )
+            filtered = filtered[mask]
+        if state_filter != "Todos":
+            filtered = filtered[filtered["estado"] == state_filter]
+        if plate_filter != "Todas":
+            filtered = filtered[filtered["placa"] == plate_filter]
+        if export_filter == "Pendiente de exportar":
+            filtered = filtered[(filtered["estado"] == "completado") & (~filtered["exportado_controlperdidas"].fillna(False))]
+        elif export_filter == "Exportado":
+            filtered = filtered[filtered["exportado_controlperdidas"].fillna(False)]
+        display_cols = ["fecha", "placa", "nom_personal", "unidad_negocio", "km_inicial", "km_final", "total_recorrido", "estado", "exportado_controlperdidas"]
+        st.caption(f"{len(filtered):,} registros encontrados")
+        st.dataframe(
+            filtered[display_cols].rename(columns={
+                "fecha":"Fecha","placa":"Placa","nom_personal":"Técnico","unidad_negocio":"UUNN",
+                "km_inicial":"KM inicial","km_final":"KM final","total_recorrido":"Total recorrido",
+                "estado":"Estado","exportado_controlperdidas":"Exportado",
+            }),
+            use_container_width=True, hide_index=True
+        )
+        csv_buffer = io.BytesIO()
+        filtered.to_excel(csv_buffer, index=False, engine="openpyxl")
+        st.download_button("⬇️ Exportar resultados a Excel", csv_buffer.getvalue(),
+                           file_name=f"KM_GLOBALMICHA_recorridos_{date.today().isoformat()}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        st.divider()
+        st.subheader("Consultar y editar un recorrido")
+        options = filtered.sort_values(["fecha"], ascending=False).to_dict("records")
+        option_labels = {
+            f"{r.get('fecha')} | {r.get('placa')} | {r.get('nom_personal') or 'Sin técnico'} | {str(r.get('id'))[:8]}": r
+            for r in options
+        }
+        if option_labels:
+            chosen_label = st.selectbox("Selecciona el recorrido", list(option_labels.keys()))
+            record = option_labels[chosen_label]
+            left, right = st.columns(2)
+            with left:
+                st.markdown("**Fotografías registradas**")
+                show_photo("KM inicial", record.get("foto_km_inicial_url"))
+                show_photo("KM final", record.get("foto_km_final_url"))
+            with right:
+                st.markdown("**Datos de control**")
+                st.write("ID:", record.get("id"))
+                st.write("Correlativo móvil:", record.get("clave_idempotencia"))
+                st.write("Estado:", record.get("estado"))
+                st.write("Total recorrido:", fmt_num(record.get("total_recorrido")))
+                st.write("Exportado:", "Sí" if record.get("exportado_controlperdidas") else "No")
+            with st.expander("Editar datos del recorrido", expanded=False):
+                st.warning("Los cambios se guardarán en Supabase y quedarán registrados en la auditoría. Los campos calculados (estado y total recorrido) no se editan manualmente.")
+                with st.form(f"edit_{record['id']}"):
+                    a, b = st.columns(2)
+                    with a:
+                        new_date = st.date_input("Fecha", value=date.fromisoformat(str(record["fecha"])[:10]))
+                        new_plate = st.text_input("Placa", value=record.get("placa") or "").upper()
+                        new_ki = st.number_input("KM inicial", min_value=0.0, value=float(record.get("km_inicial") or 0), step=1.0)
+                        new_kf = st.number_input("KM final (0 = pendiente)", min_value=0.0, value=float(record.get("km_final") or 0), step=1.0)
+                        new_name = st.text_input("Técnico", value=record.get("nom_personal") or "")
+                        new_phone = st.text_input("Celular", value=record.get("celular") or "")
+                        new_uunn = st.text_input("UUNN", value=record.get("unidad_negocio") or "")
+                        new_contract = st.text_input("Contrato", value=record.get("contrato") or "")
+                    with b:
+                        new_team = st.text_input("Cuadrilla", value=record.get("cuadrilla") or "")
+                        new_item = st.text_input("Ítem", value=record.get("item") or "")
+                        new_service = st.text_input("Servicio eléctrico", value=record.get("servicio_electrico") or "")
+                        new_ceco = st.text_input("Centro de costos", value=record.get("ceco") or "")
+                        new_fuel = st.text_input("Combustible (GLN)", value=str(record.get("comb_gln") or ""))
+                        new_lube = st.text_input("Lubricante", value=str(record.get("lubr_gl_ns") or ""))
+                        new_activity = st.text_area("Descripción de actividad", value=record.get("descripcion_actividad") or "")
+                        new_obs = st.text_area("Observaciones", value=record.get("observacion") or "")
+                    st.markdown("**Reemplazar fotografías (opcional)**")
+                    photo1 = st.file_uploader("Nueva foto KM inicial", type=["jpg","jpeg","png","webp"], key=f"p1_{record['id']}")
+                    photo2 = st.file_uploader("Nueva foto KM final", type=["jpg","jpeg","png","webp"], key=f"p2_{record['id']}")
+                    save = st.form_submit_button("Guardar modificaciones", type="primary", use_container_width=True)
+                if save:
+                    payload = {
+                        "fecha": new_date.isoformat(), "placa": new_plate.strip(),
+                        "km_inicial": float(new_ki), "km_final": float(new_kf) if new_kf > 0 else None,
+                        "nom_personal": new_name.strip(), "celular": new_phone.strip(),
+                        "unidad_negocio": new_uunn.strip(), "contrato": new_contract.strip(),
+                        "cuadrilla": new_team.strip(), "item": new_item.strip(),
+                        "servicio_electrico": new_service.strip(), "ceco": new_ceco.strip(),
+                        "comb_gln": float(new_fuel) if new_fuel.strip() else None,
+                        "lubr_gl_ns": float(new_lube) if new_lube.strip() else None,
+                        "descripcion_actividad": new_activity.strip(), "observacion": new_obs.strip(),
+                    }
+                    err = validate_record(payload)
+                    if err:
+                        st.error(err)
+                    else:
+                        try:
+                            if photo1:
+                                payload["foto_km_inicial_url"] = cloudinary_upload(photo1, new_plate, "KM_INICIAL")
+                            if photo2:
+                                payload["foto_km_final_url"] = cloudinary_upload(photo2, new_plate, "KM_FINAL")
+                            update_data = {k: v for k, v in payload.items() if k in EDITABLE_FIELDS}
+                            update_data["updated_at"] = datetime.utcnow().isoformat()
+                            db.table("recorridos").update(update_data).eq("id", record["id"]).execute()
+                            st.success("Recorrido actualizado correctamente.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"No se pudo guardar el recorrido: {exc}")
+    except Exception as exc:
+        st.error(f"Error al consultar recorridos: {exc}")
+
+# ---------------------------------------------------------------------
+# Vehículos
+# ---------------------------------------------------------------------
+elif page == "Vehículos":
+    try:
+        vehicles = fetch_all("vehiculos_activos", "*", order="placa", desc=False)
+        if not vehicles:
+            st.info("No hay vehículos en el catálogo.")
+        else:
+            df = pd.DataFrame(vehicles)
+            c1, c2 = st.columns([1, 2])
+            with c1:
+                active = st.selectbox("Estado", ["Todos", "Activos", "Inactivos"])
+            with c2:
+                term = st.text_input("Buscar placa, UUNN, contrato o centro de costos")
+            if active == "Activos": df = df[df["activo"] == True]
+            if active == "Inactivos": df = df[df["activo"] == False]
+            if term:
+                mask = pd.Series(False, index=df.index)
+                for col in ["placa","uunn","contrato","centro_costos"]:
+                    if col in df: mask |= df[col].fillna("").astype(str).str.contains(term, case=False, regex=False)
+                df = df[mask]
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            buff = io.BytesIO()
+            df.to_excel(buff, index=False, engine="openpyxl")
+            st.download_button("Exportar vehículos", buff.getvalue(), "KM_GLOBALMICHA_vehiculos.xlsx")
+    except Exception as exc:
+        st.error(f"No se pudieron consultar los vehículos: {exc}")
+
+# ---------------------------------------------------------------------
+# Asignaciones
+# ---------------------------------------------------------------------
+elif page == "Asignaciones":
+    try:
+        assignments = fetch_all("asignaciones_vehiculos", "*", order="fecha_inicio")
+        if not assignments:
+            st.info("No hay asignaciones importadas.")
+        else:
+            df = pd.DataFrame(assignments)
+            c1, c2 = st.columns(2)
+            source = c1.selectbox("Hoja de origen", ["Todas"] + sorted(df["origen_hoja"].dropna().unique().tolist()))
+            term = c2.text_input("Buscar placa o técnico")
+            if source != "Todas": df = df[df["origen_hoja"] == source]
+            if term:
+                mask = df["placa"].fillna("").astype(str).str.contains(term, case=False, regex=False)
+                mask |= df["tecnico_calificado"].fillna("").astype(str).str.contains(term, case=False, regex=False)
+                mask |= df["tecnico_apoyo"].fillna("").astype(str).str.contains(term, case=False, regex=False)
+                df = df[mask]
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            buff = io.BytesIO()
+            df.to_excel(buff, index=False, engine="openpyxl")
+            st.download_button("Exportar asignaciones", buff.getvalue(), "KM_GLOBALMICHA_asignaciones.xlsx")
+    except Exception as exc:
+        st.error(f"No se pudieron consultar las asignaciones: {exc}")
+
+# ---------------------------------------------------------------------
+# Auditoría
+# ---------------------------------------------------------------------
+elif page == "Auditoría":
+    st.caption("Historial de modificaciones administrativas. Requiere aplicar la migración SQL incluida en /sql.")
+    try:
+        logs = fetch_all("auditoria_recorridos", "*", order="created_at")
+        if not logs:
+            st.info("Todavía no hay modificaciones registradas.")
+        else:
+            df = pd.DataFrame(logs)
+            st.dataframe(df, use_container_width=True, hide_index=True)
+            buff = io.BytesIO()
+            df.to_excel(buff, index=False, engine="openpyxl")
+            st.download_button("Exportar auditoría", buff.getvalue(), "KM_GLOBALMICHA_auditoria.xlsx")
+    except Exception:
+        st.warning("La tabla de auditoría todavía no está creada. Aplica `sql/001_auditoria_admin.sql` en Supabase SQL Editor.")
