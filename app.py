@@ -743,14 +743,64 @@ elif page == "Vehículos sin reporte":
         m3.metric("Sin reporte", f"{no_report_count:,}")
 
         if missing:
-            result_rows = [{
-                "Placa": v.get("placa") or "",
-                "UUNN": vehicle_uunn(v),
-                "Contrato": v.get("contrato") or "",
-                "Centro de costos": v.get("centro_costos") or "",
-                "Estado": "🔴 NO REPORTÓ KILOMETRAJE",
-            } for v in missing]
-            missing_df = pd.DataFrame(result_rows)
+            # Datos operativos (SSEE, técnico, supervisor y observación) provienen
+            # de asignaciones_vehiculos. Se busca la asignación vigente para la
+            # fecha consultada; si no existe, se utiliza la más reciente de esa placa.
+            assignment_rows = fetch_all(
+                "asignaciones_vehiculos", "*", order="fecha_inicio", desc=True
+            )
+
+            assignments_by_plate = {}
+            for assignment_row in assignment_rows:
+                assignment_plate = normalize_plate(assignment_row.get("placa"))
+                if assignment_plate:
+                    assignments_by_plate.setdefault(assignment_plate, []).append(assignment_row)
+
+            def assignment_for_vehicle(vehicle):
+                plate_key = normalize_plate(vehicle.get("placa"))
+                candidates = assignments_by_plate.get(plate_key, [])
+                if not candidates:
+                    return {}
+
+                current_candidates = []
+                for candidate in candidates:
+                    try:
+                        start = date.fromisoformat(str(candidate.get("fecha_inicio"))[:10]) if candidate.get("fecha_inicio") else None
+                    except (TypeError, ValueError):
+                        start = None
+                    try:
+                        end = date.fromisoformat(str(candidate.get("fecha_fin"))[:10]) if candidate.get("fecha_fin") else None
+                    except (TypeError, ValueError):
+                        end = None
+                    if (start is None or start <= report_date) and (end is None or end >= report_date):
+                        current_candidates.append(candidate)
+
+                selected = current_candidates or candidates
+                selected.sort(
+                    key=lambda item: str(item.get("fecha_inicio") or "0001-01-01"),
+                    reverse=True,
+                )
+                return selected[0]
+
+            result_rows = []
+            for vehicle in missing:
+                assignment = assignment_for_vehicle(vehicle)
+                result_rows.append({
+                    "Placa": vehicle.get("placa") or "",
+                    "UUNN": vehicle_uunn(vehicle) or assignment.get("unidad_negocio") or "",
+                    "SSEE": assignment.get("servicio_electrico") or "",
+                    "tecnico_calificado": assignment.get("tecnico_calificado") or "",
+                    "supervisor_cuadrilla": assignment.get("supervisor_cuadrilla") or "",
+                    "Contrato": vehicle.get("contrato") or assignment.get("contrato") or "",
+                    "Centro de costos": vehicle.get("centro_costos") or assignment.get("centro_costos") or "",
+                    "Estado": "🔴 NO REPORTÓ KILOMETRAJE",
+                    "Observación": assignment.get("observacion") or "",
+                })
+            missing_df = pd.DataFrame(result_rows, columns=[
+                "Placa", "UUNN", "SSEE", "tecnico_calificado",
+                "supervisor_cuadrilla", "Contrato", "Centro de costos",
+                "Estado", "Observación",
+            ])
             st.dataframe(missing_df, use_container_width=True, hide_index=True)
             csv_data = missing_df.to_csv(index=False).encode("utf-8-sig")
             st.download_button(
