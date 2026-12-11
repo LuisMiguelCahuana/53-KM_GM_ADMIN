@@ -439,36 +439,64 @@ elif page == "Recorridos":
     
                     with st.form(f"edit_{record['id']}"):
                         st.markdown("#### Datos que puedes modificar")
-                        # Distribución compacta para reducir desplazamiento y facilitar la edición.
-                        a, b, c = st.columns(3)
-                        with a:
-                            new_date = st.date_input("Fecha", value=date.fromisoformat(str(record["fecha"])[:10]), key=f"fecha_{record['id']}")
-                            new_ki = st.number_input("KM inicial", min_value=0.0, value=finite_float(record.get("km_inicial")), step=1.0, key=f"ki_{record['id']}")
-                        with b:
+                        # Fila 1: fecha y valores numéricos enteros.
+                        c_fecha, c_ki, c_kf, c_fuel = st.columns(4)
+                        with c_fecha:
+                            try:
+                                current_date = date.fromisoformat(str(record.get("fecha"))[:10])
+                            except Exception:
+                                current_date = date.today()
+                            new_date = st.date_input("Fecha *", value=current_date, key=f"fecha_{record['id']}")
+                        with c_ki:
+                            new_ki = st.number_input(
+                                "KM inicial *", min_value=0, value=int(round(finite_float(record.get("km_inicial")))),
+                                step=1, format="%d", key=f"ki_{record['id']}"
+                            )
+                        with c_kf:
                             current_kf = finite_float(record.get("km_final"))
-                            new_kf = st.number_input("KM final", min_value=0.0, value=current_kf, step=1.0, key=f"kf_{record['id']}")
-                            new_fuel = st.number_input("Combustible (GLN)", min_value=0.0, value=finite_float(record.get("comb_gln")), step=1.0, key=f"fuel_{record['id']}")
-                        with c:
+                            new_kf = st.number_input(
+                                "KM final *", min_value=0, value=int(round(current_kf)),
+                                step=1, format="%d", key=f"kf_{record['id']}"
+                            )
+                        with c_fuel:
+                            new_fuel = st.number_input(
+                                "Combustible (GLN)", min_value=0,
+                                value=int(round(finite_float(record.get("comb_gln")))),
+                                step=1, format="%d", key=f"fuel_{record['id']}"
+                            )
+
+                        # Fila 2: actividad, técnico, celular y observaciones.
+                        c_activity, c_tech, c_phone, c_obs = st.columns([2, 1.35, 1, 2])
+                        with c_activity:
+                            new_activity = st.text_area(
+                                "Descripción de actividad *", value=record.get("descripcion_actividad") or "",
+                                height=95, key=f"activity_{record['id']}"
+                            )
+                        with c_tech:
                             current_tech = (assignment.get("tecnico_calificado") if assignment else record.get("nom_personal")) or ""
                             tech_options = sorted({str(x.get("tecnico_calificado")).strip() for x in assignment_rows if x.get("tecnico_calificado") and str(x.get("tecnico_calificado")).strip()})
                             if current_tech and current_tech not in tech_options:
                                 tech_options.insert(0, current_tech)
                             if tech_options:
-                                new_name = st.selectbox("Técnico", tech_options, index=tech_options.index(current_tech) if current_tech in tech_options else 0, key=f"tech_{record['id']}")
+                                new_name = st.selectbox(
+                                    "Técnico *", tech_options,
+                                    index=tech_options.index(current_tech) if current_tech in tech_options else 0,
+                                    key=f"tech_{record['id']}"
+                                )
                             else:
-                                new_name = st.text_input("Técnico", value=current_tech, key=f"tech_{record['id']}")
+                                new_name = st.text_input("Técnico *", value=current_tech, key=f"tech_{record['id']}")
+                        with c_phone:
                             new_phone = st.text_input(
-                                "Celular",
+                                "Celular *",
                                 value=(assignment.get("celular_empresa_tecnico") if assignment else record.get("celular")) or "",
-                                key=f"phone_{record['id']}",
+                                key=f"phone_{record['id']}"
                             )
-    
-                        d, e = st.columns(2)
-                        with d:
-                            new_activity = st.text_area("Descripción de actividad", value=record.get("descripcion_actividad") or "", height=95, key=f"activity_{record['id']}")
-                        with e:
-                            new_obs = st.text_area("Observaciones", value=record.get("observacion") or "", height=95, key=f"obs_{record['id']}")
-    
+                        with c_obs:
+                            new_obs = st.text_area(
+                                "Observaciones", value=record.get("observacion") or "",
+                                height=95, key=f"obs_{record['id']}"
+                            )
+
                         st.markdown("#### Fotografías del odómetro")
                         st.caption("Vista previa reducida. Adjunta una imagen solo si necesitas reemplazar la fotografía original.")
                         photo_col1, photo_col2 = st.columns(2)
@@ -496,14 +524,22 @@ elif page == "Recorridos":
                     if save:
                         payload = {
                             "fecha": new_date.isoformat(),
-                            "km_inicial": float(new_ki),
-                            "km_final": float(new_kf) if new_kf > 0 else None,
-                            "comb_gln": optional_float(new_fuel),
+                            "km_inicial": int(new_ki),
+                            "km_final": int(new_kf),
+                            "comb_gln": int(new_fuel) if int(new_fuel) > 0 else None,
                             "descripcion_actividad": new_activity.strip(),
                             "observacion": new_obs.strip(),
                         }
+                        required_missing = []
+                        if not payload["fecha"]: required_missing.append("Fecha")
+                        if not new_name or not str(new_name).strip(): required_missing.append("Técnico")
+                        if not new_phone or not new_phone.strip(): required_missing.append("Celular")
+                        if not payload["descripcion_actividad"]: required_missing.append("Descripción de actividad")
+                        if int(new_kf) <= 0: required_missing.append("KM final (debe ser mayor que cero)")
                         err = validate_record({**payload, "placa": record.get("placa")})
-                        if err:
+                        if required_missing:
+                            st.error("Completa los campos obligatorios: " + ", ".join(required_missing) + ".")
+                        elif err:
                             st.error(err)
                         elif assignment is None:
                             st.error("No se guardaron los cambios: falta una asignación vinculada en asignaciones_vehiculos.")
