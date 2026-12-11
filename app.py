@@ -270,7 +270,7 @@ with st.sidebar:
     st.caption(st.session_state.get("email", ""))
     page = st.radio(
         "Módulos",
-        ["Dashboard", "Recorridos", "Vehículos", "Asignaciones", "Auditoría"],
+        ["Dashboard", "Recorridos", "Vehículos sin reporte", "Vehículos", "Asignaciones", "Auditoría"],
         label_visibility="collapsed",
     )
     st.divider()
@@ -642,6 +642,137 @@ elif page == "Recorridos":
                                 st.error(f"No se pudo guardar el recorrido: {exc}")
     except Exception as exc:
         st.error(f"Error al consultar recorridos: {exc}")
+
+# ---------------------------------------------------------------------
+# Vehículos sin reporte (exclusivo KM_GLOBALMICHA / Supabase)
+# ---------------------------------------------------------------------
+elif page == "Vehículos sin reporte":
+    try:
+        st.caption(
+            "Compara el padrón activo de vehiculos_activos con recorridos "
+            "registrados en Supabase para la fecha seleccionada. "
+            "Un KM inicial o un KM final ya cuenta como reporte."
+        )
+
+        # Padrón maestro de vehículos de Global Micha.
+        vehicles = fetch_all("vehiculos_activos", "*", order="placa", desc=False)
+        active_vehicles = [v for v in vehicles if v.get("activo") is True]
+
+        all_recorridos = fetch_all(
+            "recorridos",
+            "id,fecha,placa,km_inicial,km_final,estado,nom_personal,unidad_negocio",
+            order="fecha",
+            desc=True,
+        )
+        valid_dates = []
+        for row in all_recorridos:
+            try:
+                valid_dates.append(date.fromisoformat(str(row.get("fecha"))[:10]))
+            except (TypeError, ValueError):
+                continue
+        default_date = max(valid_dates) if valid_dates else date.today()
+
+        c_date, c_uunn, c_search = st.columns([1, 1, 1.5])
+        with c_date:
+            report_date = st.date_input(
+                "Fecha de consulta", value=default_date,
+                key="veh_sin_reporte_fecha",
+            )
+
+        def vehicle_uunn(vehicle):
+            return str(vehicle.get("uunn") or vehicle.get("unidad_negocio") or "").strip()
+
+        uunn_values = sorted({vehicle_uunn(v) for v in active_vehicles if vehicle_uunn(v)})
+        with c_uunn:
+            selected_uunn = st.selectbox(
+                "UUNN", ["Todas"] + uunn_values,
+                key="veh_sin_reporte_uunn",
+            )
+        with c_search:
+            plate_search = st.text_input(
+                "Buscar placa", placeholder="Escribe la placa",
+                key="veh_sin_reporte_buscar",
+            )
+
+        # Igual que ReportePlacasFusionado: basta con KM inicial O KM final.
+        # Un valor 0 se considera registrado; solo None/vacío se descarta.
+        reported_plates = set()
+        for row in all_recorridos:
+            try:
+                row_date = date.fromisoformat(str(row.get("fecha"))[:10])
+            except (TypeError, ValueError):
+                continue
+            if row_date != report_date:
+                continue
+            has_initial = row.get("km_inicial") is not None and str(row.get("km_inicial")).strip() != ""
+            has_final = row.get("km_final") is not None and str(row.get("km_final")).strip() != ""
+            if has_initial or has_final:
+                key = normalize_plate(row.get("placa"))
+                if key:
+                    reported_plates.add(key)
+
+        # Deduplicar el padrón por placa normalizada.
+        catalog_by_plate = {}
+        for vehicle in active_vehicles:
+            key = normalize_plate(vehicle.get("placa"))
+            if key and key not in catalog_by_plate:
+                catalog_by_plate[key] = vehicle
+        catalog = list(catalog_by_plate.values())
+
+        total_active = len(catalog)
+        reported_count = sum(
+            1 for vehicle in catalog
+            if normalize_plate(vehicle.get("placa")) in reported_plates
+        )
+        no_report_count = total_active - reported_count
+
+        missing = [
+            vehicle for vehicle in catalog
+            if normalize_plate(vehicle.get("placa")) not in reported_plates
+        ]
+        if selected_uunn != "Todas":
+            missing = [v for v in missing if vehicle_uunn(v) == selected_uunn]
+        if plate_search.strip():
+            term = normalize_plate(plate_search)
+            missing = [v for v in missing if term in normalize_plate(v.get("placa"))]
+
+        st.subheader(f"Vehículos sin reporte · {report_date.strftime('%d/%m/%Y')}")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Vehículos activos", f"{total_active:,}")
+        m2.metric("Con reporte", f"{reported_count:,}")
+        m3.metric("Sin reporte", f"{no_report_count:,}")
+
+        if missing:
+            result_rows = [{
+                "Placa": v.get("placa") or "",
+                "UUNN": vehicle_uunn(v),
+                "Contrato": v.get("contrato") or "",
+                "Centro de costos": v.get("centro_costos") or "",
+                "Estado": "🔴 NO REPORTÓ KILOMETRAJE",
+            } for v in missing]
+            missing_df = pd.DataFrame(result_rows)
+            st.dataframe(missing_df, use_container_width=True, hide_index=True)
+            csv_data = missing_df.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                "📥 Descargar vehículos sin reporte",
+                data=csv_data,
+                file_name=f"KM_GLOBALMICHA_sin_reporte_{report_date.isoformat()}.csv",
+                mime="text/csv",
+                key="descargar_vehiculos_sin_reporte",
+            )
+        else:
+            st.success("No hay vehículos sin reporte para los filtros seleccionados.")
+
+        st.caption(
+            "Fuente: public.vehiculos_activos y public.recorridos. "
+            "Solo se consideran vehículos activos de KM_GLOBALMICHA; "
+            "no se consulta AYJ ni Distribución."
+        )
+        if st.button("🔄 Actualizar consulta", key="actualizar_vehiculos_sin_reporte"):
+            st.rerun()
+
+    except Exception as exc:
+        st.error(f"No se pudo generar el reporte de vehículos sin reporte: {exc}")
 
 # ---------------------------------------------------------------------
 # Vehículos
