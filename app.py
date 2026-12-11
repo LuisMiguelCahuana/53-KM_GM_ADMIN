@@ -788,26 +788,36 @@ elif page == "Vehículos sin reporte":
                 result_rows.append({
                     "Placa": vehicle.get("placa") or "",
                     "UUNN": vehicle_uunn(vehicle) or assignment.get("unidad_negocio") or "",
-                    "SSEE": assignment.get("servicio_electrico") or "",
+                    "SSEE": vehicle.get("ssee") or "",
                     "tecnico_calificado": assignment.get("tecnico_calificado") or "",
                     "supervisor_cuadrilla": assignment.get("supervisor_cuadrilla") or "",
                     "Contrato": vehicle.get("contrato") or assignment.get("contrato") or "",
-                    "Centro de costos": vehicle.get("centro_costos") or assignment.get("centro_costos") or "",
                     "Estado": "🔴 NO REPORTÓ KILOMETRAJE",
                     "Observación": assignment.get("observacion") or "",
                 })
             missing_df = pd.DataFrame(result_rows, columns=[
                 "Placa", "UUNN", "SSEE", "tecnico_calificado",
-                "supervisor_cuadrilla", "Contrato", "Centro de costos",
-                "Estado", "Observación",
+                "supervisor_cuadrilla", "Contrato", "Estado", "Observación",
             ])
             st.dataframe(missing_df, use_container_width=True, hide_index=True)
-            csv_data = missing_df.to_csv(index=False).encode("utf-8-sig")
+            excel_buffer = io.BytesIO()
+            with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+                missing_df.to_excel(writer, index=False, sheet_name="Vehículos sin reporte")
+                worksheet = writer.sheets["Vehículos sin reporte"]
+                worksheet.freeze_panes = "A2"
+                worksheet.auto_filter.ref = worksheet.dimensions
+                # Ajustar anchos para facilitar la lectura del reporte.
+                for column_cells in worksheet.columns:
+                    max_length = max(
+                        (len(str(cell.value)) if cell.value is not None else 0)
+                        for cell in column_cells
+                    )
+                    worksheet.column_dimensions[column_cells[0].column_letter].width = min(max(max_length + 2, 12), 42)
             st.download_button(
                 "📥 Descargar vehículos sin reporte",
-                data=csv_data,
-                file_name=f"KM_GLOBALMICHA_sin_reporte_{report_date.isoformat()}.csv",
-                mime="text/csv",
+                data=excel_buffer.getvalue(),
+                file_name=f"KM_GLOBALMICHA_sin_reporte_{report_date.isoformat()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 key="descargar_vehiculos_sin_reporte",
             )
         else:
