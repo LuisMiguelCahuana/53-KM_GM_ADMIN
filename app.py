@@ -1,5 +1,6 @@
 import io
 import re
+import math
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
@@ -130,6 +131,34 @@ def fetch_all(table: str, columns: str = "*", filters=None, order="created_at", 
             break
         start += page_size
     return rows
+
+def finite_float(value, default=0.0):
+    """Convierte valores numéricos y evita NaN/Infinity en formularios y JSON."""
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else default
+    except (TypeError, ValueError):
+        return default
+
+def optional_float(value):
+    """Devuelve None para campos numéricos opcionales vacíos o no finitos."""
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError):
+        return None
+
+def clean_json_value(value):
+    """Limpia recursivamente NaN/Infinity antes de enviar datos a PostgREST."""
+    if isinstance(value, dict):
+        return {k: clean_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [clean_json_value(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 def fmt_num(v):
     if v is None or v == "":
@@ -326,8 +355,8 @@ elif page == "Recorridos":
                     with a:
                         new_date = st.date_input("Fecha", value=date.fromisoformat(str(record["fecha"])[:10]))
                         new_plate = st.text_input("Placa", value=record.get("placa") or "").upper()
-                        new_ki = st.number_input("KM inicial", min_value=0.0, value=float(record.get("km_inicial") or 0), step=1.0)
-                        new_kf = st.number_input("KM final (0 = pendiente)", min_value=0.0, value=float(record.get("km_final") or 0), step=1.0)
+                        new_ki = st.number_input("KM inicial", min_value=0.0, value=finite_float(record.get("km_inicial")), step=1.0)
+                        new_kf = st.number_input("KM final (0 = pendiente)", min_value=0.0, value=finite_float(record.get("km_final")), step=1.0)
                         new_name = st.text_input("Técnico", value=record.get("nom_personal") or "")
                         new_phone = st.text_input("Celular", value=record.get("celular") or "")
                         new_uunn = st.text_input("UUNN", value=record.get("unidad_negocio") or "")
@@ -353,8 +382,8 @@ elif page == "Recorridos":
                         "unidad_negocio": new_uunn.strip(), "contrato": new_contract.strip(),
                         "cuadrilla": new_team.strip(), "item": new_item.strip(),
                         "servicio_electrico": new_service.strip(), "ceco": new_ceco.strip(),
-                        "comb_gln": float(new_fuel) if new_fuel.strip() else None,
-                        "lubr_gl_ns": float(new_lube) if new_lube.strip() else None,
+                        "comb_gln": optional_float(new_fuel),
+                        "lubr_gl_ns": optional_float(new_lube),
                         "descripcion_actividad": new_activity.strip(), "observacion": new_obs.strip(),
                     }
                     err = validate_record(payload)
@@ -366,7 +395,7 @@ elif page == "Recorridos":
                                 payload["foto_km_inicial_url"] = cloudinary_upload(photo1, new_plate, "KM_INICIAL")
                             if photo2:
                                 payload["foto_km_final_url"] = cloudinary_upload(photo2, new_plate, "KM_FINAL")
-                            update_data = {k: v for k, v in payload.items() if k in EDITABLE_FIELDS}
+                            update_data = clean_json_value({k: v for k, v in payload.items() if k in EDITABLE_FIELDS})
                             update_data["updated_at"] = datetime.utcnow().isoformat()
                             db.table("recorridos").update(update_data).eq("id", record["id"]).execute()
                             st.success("Recorrido actualizado correctamente.")
