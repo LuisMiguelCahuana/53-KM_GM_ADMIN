@@ -181,7 +181,8 @@ def validate_record(payload):
         kf_raw = payload.get("km_final")
         if kf_raw not in (None, ""):
             kf = Decimal(str(kf_raw))
-            if kf < ki:
+            # Cero representa KM_FINAL pendiente; solo validar cuando se registra un final real.
+            if kf > 0 and kf < ki:
                 return "El KM final no puede ser menor que el KM inicial."
     except (InvalidOperation, TypeError):
         return "Los kilometrajes deben ser valores numéricos válidos."
@@ -455,7 +456,7 @@ elif page == "Recorridos":
                         with c_kf:
                             current_kf = finite_float(record.get("km_final"))
                             new_kf = st.number_input(
-                                "KM final *", min_value=0, value=int(round(current_kf)),
+                                "KM final * (0 = todavía pendiente)", min_value=0, value=int(round(current_kf)),
                                 step=1, format="%d", key=f"kf_{record['id']}"
                             )
                         with c_fuel:
@@ -498,26 +499,36 @@ elif page == "Recorridos":
                             )
 
                         st.markdown("#### Fotografías del odómetro")
-                        st.caption("Vista previa reducida. Adjunta una imagen solo si necesitas reemplazar la fotografía original.")
+                        st.caption("Cada kilometraje registrado debe contar con su fotografía. Las fotos existentes se conservan; solo adjunta otra si necesitas reemplazarla o completar una que falte.")
                         photo_col1, photo_col2 = st.columns(2)
                         with photo_col1:
-                            st.markdown("**KM inicial**")
+                            st.markdown("**Foto KM inicial * **")
                             url1 = record.get("foto_km_inicial_url")
                             if url1 and str(url1).startswith("https://"):
                                 st.image(url1, width=150)
                                 st.markdown(f"[Abrir foto original]({url1})")
+                                st.caption("Foto registrada. No necesitas volver a adjuntarla.")
                             else:
-                                st.caption("Sin fotografía registrada")
-                            photo1 = st.file_uploader("Reemplazar foto inicial", type=["jpg", "jpeg", "png", "webp"], key=f"p1_{record['id']}")
+                                st.warning("Falta la fotografía del KM inicial. Debes adjuntarla para guardar.")
+                            photo1 = st.file_uploader(
+                                "Reemplazar / adjuntar foto inicial", type=["jpg", "jpeg", "png", "webp"],
+                                key=f"p1_{record['id']}"
+                            )
                         with photo_col2:
-                            st.markdown("**KM final**")
+                            st.markdown("**Foto KM final * **")
                             url2 = record.get("foto_km_final_url")
                             if url2 and str(url2).startswith("https://"):
                                 st.image(url2, width=150)
                                 st.markdown(f"[Abrir foto original]({url2})")
+                                st.caption("Foto registrada. No necesitas volver a adjuntarla.")
+                            elif int(new_kf) > 0:
+                                st.warning("Al registrar KM final debes adjuntar la fotografía del odómetro.")
                             else:
-                                st.caption("Sin fotografía registrada")
-                            photo2 = st.file_uploader("Reemplazar foto final", type=["jpg", "jpeg", "png", "webp"], key=f"p2_{record['id']}")
+                                st.caption("Todavía no se registra KM final. Puedes guardar el recorrido como pendiente.")
+                            photo2 = st.file_uploader(
+                                "Reemplazar / adjuntar foto final", type=["jpg", "jpeg", "png", "webp"],
+                                key=f"p2_{record['id']}"
+                            )
     
                         save = st.form_submit_button("Guardar modificaciones", type="primary", use_container_width=True)
     
@@ -532,15 +543,23 @@ elif page == "Recorridos":
                         }
                         required_missing = []
                         if not payload["fecha"]: required_missing.append("Fecha")
+                        if int(new_ki) <= 0: required_missing.append("KM inicial (debe ser mayor que cero)")
                         if not new_name or not str(new_name).strip(): required_missing.append("Técnico")
                         if not new_phone or not new_phone.strip(): required_missing.append("Celular")
                         if not payload["descripcion_actividad"]: required_missing.append("Descripción de actividad")
-                        if int(new_kf) <= 0: required_missing.append("KM final (debe ser mayor que cero)")
+                        # KM final = 0 significa que el recorrido sigue abierto/pendiente.
                         err = validate_record({**payload, "placa": record.get("placa")})
+                        missing_photos = []
+                        if not (record.get("foto_km_inicial_url") or photo1):
+                            missing_photos.append("fotografía del KM inicial")
+                        if int(new_kf) > 0 and not (record.get("foto_km_final_url") or photo2):
+                            missing_photos.append("fotografía del KM final")
                         if required_missing:
                             st.error("Completa los campos obligatorios: " + ", ".join(required_missing) + ".")
                         elif err:
                             st.error(err)
+                        elif missing_photos:
+                            st.error("No se puede guardar. Adjunta la " + " y la ".join(missing_photos) + ".")
                         elif assignment is None:
                             st.error("No se guardaron los cambios: falta una asignación vinculada en asignaciones_vehiculos.")
                         else:
