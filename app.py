@@ -188,22 +188,48 @@ def validate_record(payload):
         return "Los kilometrajes deben ser valores numéricos válidos."
     return None
 
-def cloudinary_upload(uploaded_file, plate, kind):
-    cloud = get_secret("CLOUDINARY_CLOUD_NAME")
-    api_key = get_secret("CLOUDINARY_API_KEY")
-    api_secret = get_secret("CLOUDINARY_API_SECRET")
+def cloudinary_upload(uploaded_file, plate, kind, record_date=None):
+    # Acepta tanto secretos planos como el bloque [CLOUDINARY] de Streamlit.
+    cloud_cfg = get_secret("CLOUDINARY", {})
+    cloud = get_secret("CLOUDINARY_CLOUD_NAME") or cloud_cfg.get("CLOUD_NAME")
+    api_key = get_secret("CLOUDINARY_API_KEY") or cloud_cfg.get("API_KEY")
+    api_secret = get_secret("CLOUDINARY_API_SECRET") or cloud_cfg.get("API_SECRET")
     if not all([cloud, api_key, api_secret]):
-        raise RuntimeError("Configura CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY y CLOUDINARY_API_SECRET en Streamlit Secrets.")
+        raise RuntimeError(
+            "Configura [CLOUDINARY] con CLOUD_NAME, API_KEY y API_SECRET "
+            "en Streamlit Cloud → App settings → Secrets."
+        )
+
     import hashlib
     import requests
     timestamp = int(datetime.utcnow().timestamp())
     safe_plate = normalize_plate(plate) or "SIN_PLACA"
-    public_id = f"KM_GLOBALMICHA_ADMIN/{safe_plate}/{kind}_{timestamp}"
-    params = f"public_id={public_id}&timestamp={timestamp}"
+
+    # Organiza las imágenes como KM_GLOBALMICHA/año/mes/tipo/placa.
+    try:
+        if isinstance(record_date, (date, datetime)):
+            photo_date = record_date
+        else:
+            photo_date = datetime.strptime(str(record_date)[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        photo_date = datetime.utcnow()
+
+    folder = (
+        f"KM_GLOBALMICHA/{photo_date:%Y}/{photo_date:%m}/"
+        f"{kind}/{safe_plate}"
+    )
+    public_id = f"{folder}/{kind}_{timestamp}"
+    params = f"folder={folder}&public_id={public_id}&timestamp={timestamp}"
     signature = hashlib.sha1((params + api_secret).encode("utf-8")).hexdigest()
     response = requests.post(
         f"https://api.cloudinary.com/v1_1/{cloud}/image/upload",
-        data={"public_id": public_id, "timestamp": timestamp, "api_key": api_key, "signature": signature},
+        data={
+            "folder": folder,
+            "public_id": public_id,
+            "timestamp": timestamp,
+            "api_key": api_key,
+            "signature": signature,
+        },
         files={"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type or "image/jpeg")},
         timeout=60,
     )
@@ -574,9 +600,9 @@ elif page == "Recorridos":
                             }
                             try:
                                 if photo1:
-                                    payload["foto_km_inicial_url"] = cloudinary_upload(photo1, record.get("placa"), "KM_INICIAL")
+                                    payload["foto_km_inicial_url"] = cloudinary_upload(photo1, record.get("placa"), "KM_INICIAL", payload.get("fecha") or record.get("fecha"))
                                 if photo2:
-                                    payload["foto_km_final_url"] = cloudinary_upload(photo2, record.get("placa"), "KM_FINAL")
+                                    payload["foto_km_final_url"] = cloudinary_upload(photo2, record.get("placa"), "KM_FINAL", payload.get("fecha") or record.get("fecha"))
     
                                 # Técnico y celular se actualizan en la asignación vinculada.
                                 db.table("asignaciones_vehiculos").update(
