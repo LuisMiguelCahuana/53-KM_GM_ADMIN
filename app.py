@@ -357,169 +357,191 @@ elif page == "Recorridos":
                            file_name=f"KM_GLOBALMICHA_recorridos_{date.today().isoformat()}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         st.divider()
-        st.subheader("Consultar y editar un recorrido")
-        options = filtered.sort_values(["fecha"], ascending=False).to_dict("records")
-        option_labels = {
-            f"{r.get('fecha')} | {r.get('placa')} | {r.get('nom_personal') or 'Sin técnico'} | {str(r.get('id'))[:8]}": r
-            for r in options
-        }
-        if option_labels:
-            chosen_label = st.selectbox("Selecciona el recorrido", list(option_labels.keys()))
-            record = option_labels[chosen_label]
-            left, right = st.columns(2)
-            with left:
-                st.markdown("**Fotografías registradas**")
-                show_photo("KM inicial", record.get("foto_km_inicial_url"))
-                show_photo("KM final", record.get("foto_km_final_url"))
-            with right:
-                st.markdown("**Datos de control**")
-                st.write("ID:", record.get("id"))
-                st.write("Correlativo móvil:", record.get("clave_idempotencia"))
-                st.write("Estado:", record.get("estado"))
-                st.write("Total recorrido:", fmt_num(record.get("total_recorrido")))
-                st.write("Exportado:", "Sí" if record.get("exportado_controlperdidas") else "No")
-            with st.expander("Editar datos del recorrido", expanded=False):
-                st.info("Solo se actualizarán los campos autorizados. Los demás datos del recorrido permanecerán intactos.")
-
-                # La asignación se identifica por placa y vigencia en la fecha del recorrido.
-                assignment_rows = fetch_all(
-                    "asignaciones_vehiculos", "*",
-                    filters=[("eq", ("placa", record.get("placa")))],
-                    order="fecha_inicio", desc=True,
-                )
-                rec_date = date.fromisoformat(str(record.get("fecha"))[:10])
-                valid_assignments = []
-                for item in assignment_rows:
-                    try:
-                        start_date = date.fromisoformat(str(item.get("fecha_inicio"))[:10]) if item.get("fecha_inicio") else None
-                    except Exception:
-                        start_date = None
-                    try:
-                        end_date = date.fromisoformat(str(item.get("fecha_fin"))[:10]) if item.get("fecha_fin") else None
-                    except Exception:
-                        end_date = None
-                    if (start_date is None or start_date <= rec_date) and (end_date is None or end_date >= rec_date):
-                        valid_assignments.append(item)
-                if not valid_assignments:
-                    valid_assignments = assignment_rows
-                assignment = None
-                if valid_assignments:
-                    valid_assignments.sort(key=lambda x: str(x.get("fecha_inicio") or "0001-01-01"), reverse=True)
-                    assignment = valid_assignments[0]
-                    st.caption(
-                        "Asignación vinculada: "
-                        f"{assignment.get('placa', '')} · "
-                        f"{assignment.get('origen_hoja', '')} · "
-                        f"{assignment.get('contrato', '')}"
+        st.subheader("Seleccionar recorrido para editar")
+        st.caption("Marca la casilla de un solo registro. Las fotografías se muestran únicamente en el formulario de edición, sin duplicarlas en la parte superior.")
+        options = filtered.sort_values(["fecha", "created_at"], ascending=[False, False], na_position="last").to_dict("records")
+        if options:
+            table_rows = []
+            for r in options:
+                table_rows.append({
+                    "Editar": False,
+                    "Fecha": str(r.get("fecha") or ""),
+                    "Placa": str(r.get("placa") or ""),
+                    "Técnico": str(r.get("nom_personal") or "Sin técnico"),
+                    "UUNN": str(r.get("unidad_negocio") or ""),
+                    "KM inicial": fmt_num(r.get("km_inicial")),
+                    "KM final": "Pendiente" if r.get("km_final") is None else fmt_num(r.get("km_final")),
+                    "Estado": str(r.get("estado") or ""),
+                    "ID": str(r.get("id") or "")[:8],
+                })
+            selection_df = pd.DataFrame(table_rows)
+            edited_selection = st.data_editor(
+                selection_df,
+                hide_index=True,
+                use_container_width=True,
+                height=min(360, 38 + 35 * min(len(selection_df), 9)),
+                num_rows="fixed",
+                key="recorrido_checkbox_selection",
+                column_config={
+                    "Editar": st.column_config.CheckboxColumn("Editar", help="Marca este recorrido para abrir su formulario."),
+                    "Fecha": st.column_config.TextColumn(disabled=True),
+                    "Placa": st.column_config.TextColumn(disabled=True),
+                    "Técnico": st.column_config.TextColumn(disabled=True),
+                    "UUNN": st.column_config.TextColumn(disabled=True),
+                    "KM inicial": st.column_config.TextColumn(disabled=True),
+                    "KM final": st.column_config.TextColumn(disabled=True),
+                    "Estado": st.column_config.TextColumn(disabled=True),
+                    "ID": st.column_config.TextColumn(disabled=True),
+                },
+                disabled=["Fecha", "Placa", "Técnico", "UUNN", "KM inicial", "KM final", "Estado", "ID"],
+            )
+            selected_positions = [i for i, checked in enumerate(edited_selection["Editar"].tolist()) if bool(checked)]
+            if len(selected_positions) > 1:
+                st.warning("Selecciona solamente un recorrido para editar.")
+            if len(selected_positions) == 1:
+                record = options[selected_positions[0]]
+                with st.expander(f"Editar recorrido · {record.get('fecha')} · {record.get('placa')} · {str(record.get('id'))[:8]}", expanded=True):
+                    st.info("Solo se actualizarán los campos autorizados. Los demás datos del recorrido permanecerán intactos.")
+    
+                    # La asignación se identifica por placa y vigencia en la fecha del recorrido.
+                    assignment_rows = fetch_all(
+                        "asignaciones_vehiculos", "*",
+                        filters=[("eq", ("placa", record.get("placa")))],
+                        order="fecha_inicio", desc=True,
                     )
-                else:
-                    st.error("No se encontró una asignación en asignaciones_vehiculos para esta placa. No se podrá guardar Técnico ni Celular hasta que exista la asignación.")
-
-                with st.form(f"edit_{record['id']}"):
-                    st.markdown("#### Datos que puedes modificar")
-                    # Distribución compacta para reducir desplazamiento y facilitar la edición.
-                    a, b, c = st.columns(3)
-                    with a:
-                        new_date = st.date_input("Fecha", value=date.fromisoformat(str(record["fecha"])[:10]), key=f"fecha_{record['id']}")
-                        new_ki = st.number_input("KM inicial", min_value=0.0, value=finite_float(record.get("km_inicial")), step=1.0, key=f"ki_{record['id']}")
-                    with b:
-                        current_kf = finite_float(record.get("km_final"))
-                        new_kf = st.number_input("KM final", min_value=0.0, value=current_kf, step=1.0, key=f"kf_{record['id']}")
-                        new_fuel = st.number_input("Combustible (GLN)", min_value=0.0, value=finite_float(record.get("comb_gln")), step=1.0, key=f"fuel_{record['id']}")
-                    with c:
-                        current_tech = (assignment.get("tecnico_calificado") if assignment else record.get("nom_personal")) or ""
-                        tech_options = sorted({str(x.get("tecnico_calificado")).strip() for x in assignment_rows if x.get("tecnico_calificado") and str(x.get("tecnico_calificado")).strip()})
-                        if current_tech and current_tech not in tech_options:
-                            tech_options.insert(0, current_tech)
-                        if tech_options:
-                            new_name = st.selectbox("Técnico", tech_options, index=tech_options.index(current_tech) if current_tech in tech_options else 0, key=f"tech_{record['id']}")
-                        else:
-                            new_name = st.text_input("Técnico", value=current_tech, key=f"tech_{record['id']}")
-                        new_phone = st.text_input(
-                            "Celular",
-                            value=(assignment.get("celular_empresa_tecnico") if assignment else record.get("celular")) or "",
-                            key=f"phone_{record['id']}",
-                        )
-
-                    d, e = st.columns(2)
-                    with d:
-                        new_activity = st.text_area("Descripción de actividad", value=record.get("descripcion_actividad") or "", height=95, key=f"activity_{record['id']}")
-                    with e:
-                        new_obs = st.text_area("Observaciones", value=record.get("observacion") or "", height=95, key=f"obs_{record['id']}")
-
-                    st.markdown("#### Fotografías del odómetro")
-                    st.caption("Vista previa reducida. Adjunta una imagen solo si necesitas reemplazar la fotografía original.")
-                    photo_col1, photo_col2 = st.columns(2)
-                    with photo_col1:
-                        st.markdown("**KM inicial**")
-                        url1 = record.get("foto_km_inicial_url")
-                        if url1 and str(url1).startswith("https://"):
-                            st.image(url1, width=150)
-                            st.markdown(f"[Abrir foto original]({url1})")
-                        else:
-                            st.caption("Sin fotografía registrada")
-                        photo1 = st.file_uploader("Reemplazar foto inicial", type=["jpg", "jpeg", "png", "webp"], key=f"p1_{record['id']}")
-                    with photo_col2:
-                        st.markdown("**KM final**")
-                        url2 = record.get("foto_km_final_url")
-                        if url2 and str(url2).startswith("https://"):
-                            st.image(url2, width=150)
-                            st.markdown(f"[Abrir foto original]({url2})")
-                        else:
-                            st.caption("Sin fotografía registrada")
-                        photo2 = st.file_uploader("Reemplazar foto final", type=["jpg", "jpeg", "png", "webp"], key=f"p2_{record['id']}")
-
-                    save = st.form_submit_button("Guardar modificaciones", type="primary", use_container_width=True)
-
-                if save:
-                    payload = {
-                        "fecha": new_date.isoformat(),
-                        "km_inicial": float(new_ki),
-                        "km_final": float(new_kf) if new_kf > 0 else None,
-                        "comb_gln": optional_float(new_fuel),
-                        "descripcion_actividad": new_activity.strip(),
-                        "observacion": new_obs.strip(),
-                    }
-                    err = validate_record({**payload, "placa": record.get("placa")})
-                    if err:
-                        st.error(err)
-                    elif assignment is None:
-                        st.error("No se guardaron los cambios: falta una asignación vinculada en asignaciones_vehiculos.")
-                    else:
-                        old_assignment = {
-                            "tecnico_calificado": assignment.get("tecnico_calificado"),
-                            "celular_empresa_tecnico": assignment.get("celular_empresa_tecnico"),
-                        }
-                        assignment_update = {
-                            "tecnico_calificado": new_name.strip(),
-                            "celular_empresa_tecnico": new_phone.strip(),
-                            "updated_at": datetime.utcnow().isoformat(),
-                        }
+                    rec_date = date.fromisoformat(str(record.get("fecha"))[:10])
+                    valid_assignments = []
+                    for item in assignment_rows:
                         try:
-                            if photo1:
-                                payload["foto_km_inicial_url"] = cloudinary_upload(photo1, record.get("placa"), "KM_INICIAL")
-                            if photo2:
-                                payload["foto_km_final_url"] = cloudinary_upload(photo2, record.get("placa"), "KM_FINAL")
-
-                            # Técnico y celular se actualizan en la asignación vinculada.
-                            db.table("asignaciones_vehiculos").update(
-                                clean_json_value(assignment_update)
-                            ).eq("id", assignment["id"]).execute()
-
-                            # Los campos restantes se actualizan únicamente en recorridos.
-                            update_data = clean_json_value(payload)
-                            update_data["updated_at"] = datetime.utcnow().isoformat()
-                            db.table("recorridos").update(update_data).eq("id", record["id"]).execute()
-                            st.success("Recorrido y asignación actualizados correctamente.")
-                            st.rerun()
-                        except Exception as exc:
+                            start_date = date.fromisoformat(str(item.get("fecha_inicio"))[:10]) if item.get("fecha_inicio") else None
+                        except Exception:
+                            start_date = None
+                        try:
+                            end_date = date.fromisoformat(str(item.get("fecha_fin"))[:10]) if item.get("fecha_fin") else None
+                        except Exception:
+                            end_date = None
+                        if (start_date is None or start_date <= rec_date) and (end_date is None or end_date >= rec_date):
+                            valid_assignments.append(item)
+                    if not valid_assignments:
+                        valid_assignments = assignment_rows
+                    assignment = None
+                    if valid_assignments:
+                        valid_assignments.sort(key=lambda x: str(x.get("fecha_inicio") or "0001-01-01"), reverse=True)
+                        assignment = valid_assignments[0]
+                        st.caption(
+                            "Asignación vinculada: "
+                            f"{assignment.get('placa', '')} · "
+                            f"{assignment.get('origen_hoja', '')} · "
+                            f"{assignment.get('contrato', '')}"
+                        )
+                    else:
+                        st.error("No se encontró una asignación en asignaciones_vehiculos para esta placa. No se podrá guardar Técnico ni Celular hasta que exista la asignación.")
+    
+                    with st.form(f"edit_{record['id']}"):
+                        st.markdown("#### Datos que puedes modificar")
+                        # Distribución compacta para reducir desplazamiento y facilitar la edición.
+                        a, b, c = st.columns(3)
+                        with a:
+                            new_date = st.date_input("Fecha", value=date.fromisoformat(str(record["fecha"])[:10]), key=f"fecha_{record['id']}")
+                            new_ki = st.number_input("KM inicial", min_value=0.0, value=finite_float(record.get("km_inicial")), step=1.0, key=f"ki_{record['id']}")
+                        with b:
+                            current_kf = finite_float(record.get("km_final"))
+                            new_kf = st.number_input("KM final", min_value=0.0, value=current_kf, step=1.0, key=f"kf_{record['id']}")
+                            new_fuel = st.number_input("Combustible (GLN)", min_value=0.0, value=finite_float(record.get("comb_gln")), step=1.0, key=f"fuel_{record['id']}")
+                        with c:
+                            current_tech = (assignment.get("tecnico_calificado") if assignment else record.get("nom_personal")) or ""
+                            tech_options = sorted({str(x.get("tecnico_calificado")).strip() for x in assignment_rows if x.get("tecnico_calificado") and str(x.get("tecnico_calificado")).strip()})
+                            if current_tech and current_tech not in tech_options:
+                                tech_options.insert(0, current_tech)
+                            if tech_options:
+                                new_name = st.selectbox("Técnico", tech_options, index=tech_options.index(current_tech) if current_tech in tech_options else 0, key=f"tech_{record['id']}")
+                            else:
+                                new_name = st.text_input("Técnico", value=current_tech, key=f"tech_{record['id']}")
+                            new_phone = st.text_input(
+                                "Celular",
+                                value=(assignment.get("celular_empresa_tecnico") if assignment else record.get("celular")) or "",
+                                key=f"phone_{record['id']}",
+                            )
+    
+                        d, e = st.columns(2)
+                        with d:
+                            new_activity = st.text_area("Descripción de actividad", value=record.get("descripcion_actividad") or "", height=95, key=f"activity_{record['id']}")
+                        with e:
+                            new_obs = st.text_area("Observaciones", value=record.get("observacion") or "", height=95, key=f"obs_{record['id']}")
+    
+                        st.markdown("#### Fotografías del odómetro")
+                        st.caption("Vista previa reducida. Adjunta una imagen solo si necesitas reemplazar la fotografía original.")
+                        photo_col1, photo_col2 = st.columns(2)
+                        with photo_col1:
+                            st.markdown("**KM inicial**")
+                            url1 = record.get("foto_km_inicial_url")
+                            if url1 and str(url1).startswith("https://"):
+                                st.image(url1, width=150)
+                                st.markdown(f"[Abrir foto original]({url1})")
+                            else:
+                                st.caption("Sin fotografía registrada")
+                            photo1 = st.file_uploader("Reemplazar foto inicial", type=["jpg", "jpeg", "png", "webp"], key=f"p1_{record['id']}")
+                        with photo_col2:
+                            st.markdown("**KM final**")
+                            url2 = record.get("foto_km_final_url")
+                            if url2 and str(url2).startswith("https://"):
+                                st.image(url2, width=150)
+                                st.markdown(f"[Abrir foto original]({url2})")
+                            else:
+                                st.caption("Sin fotografía registrada")
+                            photo2 = st.file_uploader("Reemplazar foto final", type=["jpg", "jpeg", "png", "webp"], key=f"p2_{record['id']}")
+    
+                        save = st.form_submit_button("Guardar modificaciones", type="primary", use_container_width=True)
+    
+                    if save:
+                        payload = {
+                            "fecha": new_date.isoformat(),
+                            "km_inicial": float(new_ki),
+                            "km_final": float(new_kf) if new_kf > 0 else None,
+                            "comb_gln": optional_float(new_fuel),
+                            "descripcion_actividad": new_activity.strip(),
+                            "observacion": new_obs.strip(),
+                        }
+                        err = validate_record({**payload, "placa": record.get("placa")})
+                        if err:
+                            st.error(err)
+                        elif assignment is None:
+                            st.error("No se guardaron los cambios: falta una asignación vinculada en asignaciones_vehiculos.")
+                        else:
+                            old_assignment = {
+                                "tecnico_calificado": assignment.get("tecnico_calificado"),
+                                "celular_empresa_tecnico": assignment.get("celular_empresa_tecnico"),
+                            }
+                            assignment_update = {
+                                "tecnico_calificado": new_name.strip(),
+                                "celular_empresa_tecnico": new_phone.strip(),
+                                "updated_at": datetime.utcnow().isoformat(),
+                            }
                             try:
+                                if photo1:
+                                    payload["foto_km_inicial_url"] = cloudinary_upload(photo1, record.get("placa"), "KM_INICIAL")
+                                if photo2:
+                                    payload["foto_km_final_url"] = cloudinary_upload(photo2, record.get("placa"), "KM_FINAL")
+    
+                                # Técnico y celular se actualizan en la asignación vinculada.
                                 db.table("asignaciones_vehiculos").update(
-                                    clean_json_value({**old_assignment, "updated_at": datetime.utcnow().isoformat()})
+                                    clean_json_value(assignment_update)
                                 ).eq("id", assignment["id"]).execute()
-                            except Exception:
-                                st.error("No se pudo completar la actualización y tampoco se pudo restaurar la asignación. Verifica ambas tablas en Supabase.")
-                            st.error(f"No se pudo guardar el recorrido: {exc}")
+    
+                                # Los campos restantes se actualizan únicamente en recorridos.
+                                update_data = clean_json_value(payload)
+                                update_data["updated_at"] = datetime.utcnow().isoformat()
+                                db.table("recorridos").update(update_data).eq("id", record["id"]).execute()
+                                st.success("Recorrido y asignación actualizados correctamente.")
+                                st.rerun()
+                            except Exception as exc:
+                                try:
+                                    db.table("asignaciones_vehiculos").update(
+                                        clean_json_value({**old_assignment, "updated_at": datetime.utcnow().isoformat()})
+                                    ).eq("id", assignment["id"]).execute()
+                                except Exception:
+                                    st.error("No se pudo completar la actualización y tampoco se pudo restaurar la asignación. Verifica ambas tablas en Supabase.")
+                                st.error(f"No se pudo guardar el recorrido: {exc}")
     except Exception as exc:
         st.error(f"Error al consultar recorridos: {exc}")
 
