@@ -516,18 +516,19 @@ elif page == "Recorridos":
                                 height=95, key=f"activity_{record['id']}"
                             )
                         with c_tech:
-                            current_tech = (assignment.get("tecnico_calificado") if assignment else record.get("nom_personal")) or ""
-                            tech_options = sorted({str(x.get("tecnico_calificado")).strip() for x in assignment_rows if x.get("tecnico_calificado") and str(x.get("tecnico_calificado")).strip()})
-                            if current_tech and current_tech not in tech_options:
-                                tech_options.insert(0, current_tech)
-                            if tech_options:
-                                new_name = st.selectbox(
-                                    "Técnico *", tech_options,
-                                    index=tech_options.index(current_tech) if current_tech in tech_options else 0,
-                                    key=f"tech_{record['id']}"
-                                )
-                            else:
-                                new_name = st.text_input("Técnico *", value=current_tech, key=f"tech_{record['id']}")
+                            # Campo de texto libre: permite modificar el nombre del técnico
+                            # sin limitarlo a los técnicos existentes en un combo box.
+                            current_tech = (
+                                assignment.get("tecnico_calificado")
+                                if assignment and assignment.get("tecnico_calificado")
+                                else record.get("nom_personal")
+                            ) or ""
+                            new_name = st.text_input(
+                                "Técnico *",
+                                value=str(current_tech),
+                                placeholder="Ingrese el nombre del técnico",
+                                key=f"tech_{record['id']}"
+                            )
                         with c_phone:
                             new_phone = st.text_input(
                                 "Celular *",
