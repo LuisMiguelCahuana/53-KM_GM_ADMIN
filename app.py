@@ -189,7 +189,7 @@ def validate_record(payload):
     return None
 
 def cloudinary_upload(uploaded_file, plate, kind, record_date=None):
-    # Acepta tanto secretos planos como el bloque [CLOUDINARY] de Streamlit.
+    # Acepta secretos planos o el bloque [CLOUDINARY] de Streamlit.
     cloud_cfg = get_secret("CLOUDINARY", {})
     cloud = get_secret("CLOUDINARY_CLOUD_NAME") or cloud_cfg.get("CLOUD_NAME")
     api_key = get_secret("CLOUDINARY_API_KEY") or cloud_cfg.get("API_KEY")
@@ -202,10 +202,11 @@ def cloudinary_upload(uploaded_file, plate, kind, record_date=None):
 
     import hashlib
     import requests
-    timestamp = int(datetime.utcnow().timestamp())
-    safe_plate = normalize_plate(plate) or "SIN_PLACA"
 
-    # Organiza las imágenes como KM_GLOBALMICHA/año/mes/tipo/placa.
+    # Conservar el guion de la placa: BBX-917 (no BBX917).
+    safe_plate = re.sub(r"[^A-Z0-9-]", "", str(plate or "").upper()) or "SIN-PLACA"
+
+    # Fecha de la fila que se está editando.
     try:
         if isinstance(record_date, (date, datetime)):
             photo_date = record_date
@@ -214,23 +215,38 @@ def cloudinary_upload(uploaded_file, plate, kind, record_date=None):
     except (TypeError, ValueError):
         photo_date = datetime.utcnow()
 
+    # La carpeta se envía SOLO en el parámetro folder.
     folder = (
         f"KM_GLOBALMICHA/{photo_date:%Y}/{photo_date:%m}/"
         f"{kind}/{safe_plate}"
     )
-    public_id = f"{folder}/{kind}_{timestamp}"
-    params = f"folder={folder}&public_id={public_id}&timestamp={timestamp}"
-    signature = hashlib.sha1((params + api_secret).encode("utf-8")).hexdigest()
+
+    # public_id debe ser únicamente el nombre del archivo, no repetir la ruta.
+    prefix = "Inicial" if kind == "KM_INICIAL" else "Final"
+    filename = f"{prefix}_{photo_date:%d%m%Y}"
+    timestamp = int(datetime.utcnow().timestamp())
+    api_params = {
+        "folder": folder,
+        "public_id": filename,
+        "timestamp": timestamp,
+    }
+    signature_base = "&".join(f"{key}={api_params[key]}" for key in sorted(api_params))
+    signature = hashlib.sha1((signature_base + api_secret).encode("utf-8")).hexdigest()
+
     response = requests.post(
         f"https://api.cloudinary.com/v1_1/{cloud}/image/upload",
         data={
-            "folder": folder,
-            "public_id": public_id,
-            "timestamp": timestamp,
+            **api_params,
             "api_key": api_key,
             "signature": signature,
         },
-        files={"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type or "image/jpeg")},
+        files={
+            "file": (
+                uploaded_file.name,
+                uploaded_file.getvalue(),
+                uploaded_file.type or "image/jpeg",
+            )
+        },
         timeout=60,
     )
     response.raise_for_status()
