@@ -1,11 +1,11 @@
 import io
 import re
+import html
 import math
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 from supabase import create_client, Client
 from postgrest.exceptions import APIError
@@ -398,48 +398,43 @@ elif page == "Recorridos":
             grafico_ranking = ranking.head(top_n).sort_values("Kilometros", ascending=True)
             max_km_grafico = float(grafico_ranking["Kilometros"].max()) if not grafico_ranking.empty else 0.0
 
-            fig_ranking = go.Figure(go.Bar(
-                x=grafico_ranking["Kilometros"].tolist(),
-                y=grafico_ranking["placa"].astype(str).tolist(),
-                orientation="h",
-                text=[f"{v:,.0f} km" for v in grafico_ranking["Kilometros"]],
-                textposition="outside",
-                cliponaxis=False,
-                customdata=grafico_ranking[["Registros", "Dias_trabajados"]].to_numpy(),
-                hovertemplate=(
-                    "Placa: %{y}<br>Kilómetros: %{x:,.0f}"
-                    "<br>Registros: %{customdata[0]}"
-                    "<br>Días trabajados: %{customdata[1]}<extra></extra>"
-                ),
-                marker_color="#79bef0",
-                width=0.75,
-            ))
-            fig_ranking.update_layout(
-                title=f"Top {top_n} placas con más kilómetros recorridos",
-                height=max(420, 26 * len(grafico_ranking) + 130),
-                margin=dict(l=95, r=110, t=65, b=55),
-                autosize=True,
-                showlegend=False,
-                dragmode=False,
-                uirevision="ranking-km-supabase-v1",
-                bargap=0.20,
-                uniformtext_mode="show",
+            # Gráfico horizontal con HTML/CSS nativo: evita depender de Plotly
+            # y conserva la lectura visual del ranking de kilometraje.py.
+            max_km_grafico = float(grafico_ranking["Kilometros"].max()) if not grafico_ranking.empty else 0.0
+            barras_html = []
+            for _, fila in grafico_ranking.sort_values("Kilometros", ascending=False).iterrows():
+                placa = html.escape(str(fila["placa"]))
+                kilometros = float(fila["Kilometros"])
+                registros = int(fila["Registros"])
+                dias = int(fila["Dias_trabajados"])
+                porcentaje = (kilometros / max_km_grafico * 100) if max_km_grafico > 0 else 0
+                barras_html.append(
+                    f"""<div class=\"km-rank-row\" title=\"Placa: {placa} | Registros: {registros} | Días trabajados: {dias}\">
+                        <div class=\"km-rank-plate\">{placa}</div>
+                        <div class=\"km-rank-track\"><div class=\"km-rank-bar\" style=\"width:{porcentaje:.2f}%\"></div></div>
+                        <div class=\"km-rank-value\">{kilometros:,.0f} km</div>
+                    </div>"""
+                )
+
+            altura_grafico = max(280, 31 * len(barras_html) + 24)
+            st.markdown(
+                f"""<style>
+                .km-rank-chart {{ width:100%; padding:12px 8px 14px 0; box-sizing:border-box; }}
+                .km-rank-title {{ font-size:15px; font-weight:600; margin:0 0 18px 0; color:var(--text-color); }}
+                .km-rank-row {{ display:grid; grid-template-columns:minmax(62px, 82px) minmax(80px, 1fr) 92px; align-items:center; gap:9px; margin:0 0 8px 0; min-height:22px; }}
+                .km-rank-plate {{ color:var(--text-color); font-size:12px; text-align:right; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+                .km-rank-track {{ width:100%; height:18px; background:rgba(128,128,128,.12); border-radius:2px; overflow:hidden; }}
+                .km-rank-bar {{ height:100%; background:#79bef0; border-radius:2px; min-width:2px; }}
+                .km-rank-value {{ color:var(--text-color); font-size:12px; white-space:nowrap; }}
+                @media (max-width: 520px) {{ .km-rank-row {{ grid-template-columns:62px minmax(50px, 1fr) 78px; gap:6px; }} .km-rank-value {{ font-size:11px; }} }}
+                </style>
+                <div class=\"km-rank-chart\">
+                    <div class=\"km-rank-title\">Top {top_n} placas con más kilómetros recorridos</div>
+                    {''.join(barras_html)}
+                </div>""",
+                unsafe_allow_html=True,
             )
-            fig_ranking.update_xaxes(
-                title="Kilómetros recorridos",
-                range=[0, max_km_grafico * 1.22 if max_km_grafico > 0 else 1],
-                autorange=False,
-                fixedrange=True,
-                automargin=True,
-                rangemode="tozero",
-            )
-            fig_ranking.update_yaxes(title=None, fixedrange=True, automargin=True, type="category")
-            st.plotly_chart(
-                fig_ranking,
-                use_container_width=True,
-                key="grafico_ranking_placas_supabase",
-                config={"displayModeBar": False, "scrollZoom": False, "responsive": True},
-            )
+
         else:
             st.info("No hay recorridos completados con kilometraje válido para elaborar el ranking.")
 
