@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from supabase import create_client, Client
 from postgrest.exceptions import APIError
 
@@ -416,24 +417,35 @@ elif page == "Recorridos":
                     </div>"""
                 )
 
-            altura_grafico = max(280, 31 * len(barras_html) + 24)
-            st.markdown(
-                f"""<style>
-                .km-rank-chart {{ width:100%; padding:12px 8px 14px 0; box-sizing:border-box; }}
-                .km-rank-title {{ font-size:15px; font-weight:600; margin:0 0 18px 0; color:var(--text-color); }}
-                .km-rank-row {{ display:grid; grid-template-columns:minmax(62px, 82px) minmax(80px, 1fr) 92px; align-items:center; gap:9px; margin:0 0 8px 0; min-height:22px; }}
-                .km-rank-plate {{ color:var(--text-color); font-size:12px; text-align:right; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-                .km-rank-track {{ width:100%; height:18px; background:rgba(128,128,128,.12); border-radius:2px; overflow:hidden; }}
-                .km-rank-bar {{ height:100%; background:#79bef0; border-radius:2px; min-width:2px; }}
-                .km-rank-value {{ color:var(--text-color); font-size:12px; white-space:nowrap; }}
-                @media (max-width: 520px) {{ .km-rank-row {{ grid-template-columns:62px minmax(50px, 1fr) 78px; gap:6px; }} .km-rank-value {{ font-size:11px; }} }}
+            altura_grafico = max(300, 31 * len(barras_html) + 60)
+            # Renderizar en un componente HTML aislado. st.markdown puede interpretar
+            # HTML multilínea indentado como bloque de código en vez de dibujarlo.
+            documento_grafico = f"""<!doctype html>
+            <html lang="es">
+              <head>
+                <meta charset="utf-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1">
+                <style>
+                  * {{ box-sizing: border-box; }}
+                  html, body {{ margin: 0; padding: 0; background: transparent; font-family: Arial, sans-serif; }}
+                  .km-rank-chart {{ width: 100%; padding: 8px 8px 12px 0; }}
+                  .km-rank-title {{ font-size: 14px; font-weight: 600; margin: 0 0 16px; color: #f2f2f2; }}
+                  .km-rank-row {{ display: grid; grid-template-columns: 82px minmax(80px, 1fr) 92px; align-items: center; gap: 9px; margin: 0 0 8px; min-height: 22px; }}
+                  .km-rank-plate {{ color: #e8e8e8; font-size: 12px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+                  .km-rank-track {{ width: 100%; height: 18px; background: rgba(160,160,160,.18); border-radius: 2px; overflow: hidden; }}
+                  .km-rank-bar {{ height: 100%; background: #79bef0; border-radius: 2px; min-width: 2px; }}
+                  .km-rank-value {{ color: #e8e8e8; font-size: 12px; white-space: nowrap; }}
+                  @media (max-width: 520px) {{ .km-rank-row {{ grid-template-columns: 62px minmax(50px, 1fr) 78px; gap: 6px; }} .km-rank-value {{ font-size: 11px; }} }}
                 </style>
-                <div class=\"km-rank-chart\">
-                    <div class=\"km-rank-title\">Top {top_n} placas con más kilómetros recorridos</div>
-                    {''.join(barras_html)}
-                </div>""",
-                unsafe_allow_html=True,
-            )
+              </head>
+              <body>
+                <div class="km-rank-chart">
+                  <div class="km-rank-title">Top {top_n} placas con más kilómetros recorridos</div>
+                  {''.join(barras_html)}
+                </div>
+              </body>
+            </html>"""
+            components.html(documento_grafico, height=altura_grafico, scrolling=False)
 
         else:
             st.info("No hay recorridos completados con kilometraje válido para elaborar el ranking.")
