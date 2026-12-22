@@ -450,55 +450,86 @@ elif page == "Recorridos":
         else:
             st.info("No hay recorridos completados con kilometraje válido para elaborar el ranking.")
 
-        st.divider()
-        st.subheader("Filtros para seleccionar recorridos que deseas editar")
-        f1, f2, f3, f4 = st.columns([1.2, 1, 1, 1])
-        search = f1.text_input("Buscar correlativo, placa o técnico", placeholder="Placa / nombre / ID")
-        states = sorted([x for x in df0["estado"].dropna().unique().tolist()])
-        state_filter = f2.selectbox("Estado", ["Todos"] + states)
-        plates = sorted([x for x in df0["placa"].dropna().unique().tolist()])
-        plate_filter = f3.selectbox("Placa", ["Todas"] + plates)
-        export_filter = f4.selectbox("Exportación", ["Todas", "Pendiente de exportar", "Exportado"])
-        valid_dates = pd.to_datetime(df0["fecha"], errors="coerce").dropna()
+        # Los filtros se ubican inmediatamente encima de la tabla y solo
+        # determinan qué recorridos aparecen para selección/edición.
+        st.subheader("Seleccionar recorrido para editar")
+        st.caption("Filtra los recorridos por contrato, unidad de negocio, placa y periodo.")
+
+        # Normalizar columnas de filtro para admitir registros antiguos o nulos.
+        contratos_col = (
+            df0["contrato"].fillna("").astype(str).str.strip()
+            if "contrato" in df0.columns else pd.Series("", index=df0.index)
+        )
+        uunn_col = (
+            df0["unidad_negocio"].fillna("").astype(str).str.strip()
+            if "unidad_negocio" in df0.columns else pd.Series("", index=df0.index)
+        )
+        placas_col = (
+            df0["placa"].fillna("").astype(str).str.strip()
+            if "placa" in df0.columns else pd.Series("", index=df0.index)
+        )
+
+        f_contrato, f_uunn, f_placa, f_desde, f_hasta = st.columns([1.25, 1.35, 1.0, 1.0, 1.0])
+        contratos = ["Todos"] + sorted(v for v in contratos_col.unique().tolist() if v)
+        contrato_filter = f_contrato.selectbox(
+            "Contrato", contratos, key="recorridos_filtro_contrato"
+        )
+
+        base_filtros = df0.copy()
+        if contrato_filter != "Todos":
+            base_filtros = base_filtros[contratos_col == contrato_filter]
+
+        uunn_base = (
+            base_filtros["unidad_negocio"].fillna("").astype(str).str.strip()
+            if "unidad_negocio" in base_filtros.columns
+            else pd.Series("", index=base_filtros.index)
+        )
+        uunn_options = ["Todas"] + sorted(v for v in uunn_base.unique().tolist() if v)
+        uunn_filter = f_uunn.selectbox(
+            "Unidad de negocio", uunn_options, key="recorridos_filtro_uunn"
+        )
+        if uunn_filter != "Todas":
+            base_filtros = base_filtros[uunn_base == uunn_filter]
+
+        placas_base = (
+            base_filtros["placa"].fillna("").astype(str).str.strip()
+            if "placa" in base_filtros.columns
+            else pd.Series("", index=base_filtros.index)
+        )
+        placas_options = ["Todas"] + sorted(v for v in placas_base.unique().tolist() if v)
+        placa_filter = f_placa.selectbox(
+            "Placa", placas_options, key="recorridos_filtro_placa"
+        )
+
+        valid_dates = pd.to_datetime(df0.get("fecha", pd.Series(dtype=object)), errors="coerce").dropna()
         min_date = valid_dates.min().date() if not valid_dates.empty else date.today()
         max_date = valid_dates.max().date() if not valid_dates.empty else date.today()
-        d1, d2 = st.columns(2)
-        date_from = d1.date_input("Desde", value=min_date)
-        date_to = d2.date_input("Hasta", value=max_date)
+        date_from = f_desde.date_input("Desde", value=min_date, key="recorridos_filtro_desde")
+        date_to = f_hasta.date_input("Hasta", value=max_date, key="recorridos_filtro_hasta")
 
         filtered = df0.copy()
         parsed_dates = pd.to_datetime(filtered["fecha"], errors="coerce").dt.date
-        filtered = filtered[(parsed_dates >= date_from) & (parsed_dates <= date_to)]
-        if search.strip():
-            term = search.strip().lower()
-            mask = (
-                filtered["placa"].fillna("").astype(str).str.lower().str.contains(term, regex=False)
-                | filtered["nom_personal"].fillna("").astype(str).str.lower().str.contains(term, regex=False)
-                | filtered["id"].fillna("").astype(str).str.lower().str.contains(term, regex=False)
-                | filtered["clave_idempotencia"].fillna("").astype(str).str.lower().str.contains(term, regex=False)
-            )
-            filtered = filtered[mask]
-        if state_filter != "Todos":
-            filtered = filtered[filtered["estado"] == state_filter]
-        if plate_filter != "Todas":
-            filtered = filtered[filtered["placa"] == plate_filter]
-        if export_filter == "Pendiente de exportar":
-            filtered = filtered[(filtered["estado"] == "completado") & (~filtered["exportado_controlperdidas"].fillna(False))]
-        elif export_filter == "Exportado":
-            filtered = filtered[filtered["exportado_controlperdidas"].fillna(False)]
+        if date_from <= date_to:
+            filtered = filtered[(parsed_dates >= date_from) & (parsed_dates <= date_to)]
+        else:
+            st.warning("La fecha 'Desde' no puede ser posterior a la fecha 'Hasta'.")
+            filtered = filtered.iloc[0:0]
+
+        if contrato_filter != "Todos":
+            filtered = filtered[
+                filtered["contrato"].fillna("").astype(str).str.strip() == contrato_filter
+            ] if "contrato" in filtered.columns else filtered.iloc[0:0]
+        if uunn_filter != "Todas":
+            filtered = filtered[
+                filtered["unidad_negocio"].fillna("").astype(str).str.strip() == uunn_filter
+            ] if "unidad_negocio" in filtered.columns else filtered.iloc[0:0]
+        if placa_filter != "Todas":
+            filtered = filtered[
+                filtered["placa"].fillna("").astype(str).str.strip() == placa_filter
+            ]
 
         st.caption(f"{len(filtered):,} registros encontrados para edición.")
-        csv_buffer = io.BytesIO()
-        filtered.to_excel(csv_buffer, index=False, engine="openpyxl")
-        st.download_button(
-            "⬇️ Exportar resultados a Excel",
-            csv_buffer.getvalue(),
-            file_name=f"KM_GLOBALMICHA_recorridos_{date.today().isoformat()}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-        st.divider()
-        st.subheader("Seleccionar recorrido para editar")
-        st.caption("Marca la casilla de un solo registro. Las fotografías se muestran únicamente en el formulario de edición, sin duplicarlas en la parte superior.")
+        st.caption("Marca la casilla de un solo registro. Las fotografías se muestran únicamente en el formulario de edición.")
         options = filtered.sort_values(["fecha", "created_at"], ascending=[False, False], na_position="last").to_dict("records")
         if options:
             table_rows = []
@@ -534,6 +565,14 @@ elif page == "Recorridos":
                     "ID": st.column_config.TextColumn(disabled=True),
                 },
                 disabled=["Fecha", "Placa", "Técnico", "UUNN", "KM inicial", "KM final", "Estado", "ID"],
+            )
+            csv_buffer = io.BytesIO()
+            filtered.to_excel(csv_buffer, index=False, engine="openpyxl")
+            st.download_button(
+                "⬇️ Exportar resultados a Excel",
+                csv_buffer.getvalue(),
+                file_name=f"KM_GLOBALMICHA_recorridos_{date.today().isoformat()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
             selected_positions = [i for i, checked in enumerate(edited_selection["Editar"].tolist()) if bool(checked)]
             if len(selected_positions) > 1:
