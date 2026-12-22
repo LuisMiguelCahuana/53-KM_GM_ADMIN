@@ -5,6 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 from supabase import create_client, Client
 from postgrest.exceptions import APIError
@@ -351,6 +352,99 @@ elif page == "Recorridos":
                 row["celular"] = candidates[0].get("celular_empresa_tecnico") or row.get("celular")
 
         df0 = pd.DataFrame(rows)
+
+        # -------------------------------------------------------------
+        # Ranking general de placas: independiente de los filtros
+        # que se utilizarán más abajo para localizar registros a editar.
+        # -------------------------------------------------------------
+        st.subheader("🏆 Placas con más kilómetros")
+        chart_data = df0.copy()
+        chart_data["_km_inicial_num"] = pd.to_numeric(chart_data.get("km_inicial"), errors="coerce")
+        chart_data["_km_final_num"] = pd.to_numeric(chart_data.get("km_final"), errors="coerce")
+        chart_data["_km_total_num"] = pd.to_numeric(chart_data.get("total_recorrido"), errors="coerce")
+
+        # Si el total no está guardado, se calcula a partir del odómetro.
+        missing_total = (
+            chart_data["_km_total_num"].isna()
+            & chart_data["_km_inicial_num"].notna()
+            & chart_data["_km_final_num"].notna()
+        )
+        chart_data.loc[missing_total, "_km_total_num"] = (
+            chart_data.loc[missing_total, "_km_final_num"]
+            - chart_data.loc[missing_total, "_km_inicial_num"]
+        )
+
+        chart_data = chart_data[
+            chart_data["estado"].astype(str).str.lower().eq("completado")
+            & chart_data["placa"].notna()
+            & chart_data["_km_total_num"].notna()
+            & (chart_data["_km_total_num"] >= 0)
+        ].copy()
+
+        if not chart_data.empty:
+            chart_data["_fecha_chart"] = pd.to_datetime(chart_data["fecha"], errors="coerce")
+            ranking = chart_data.groupby("placa", as_index=False).agg(
+                Kilometros=("_km_total_num", "sum"),
+                Registros=("_km_total_num", "count"),
+                Dias_trabajados=("_fecha_chart", lambda values: values.dt.date.nunique()),
+            ).sort_values("Kilometros", ascending=False)
+
+            top_n = st.selectbox(
+                "Cantidad de placas en el gráfico",
+                options=[10, 15, 20, 30, 50],
+                index=2,
+                key="top_placas_km_supabase",
+            )
+            grafico_ranking = ranking.head(top_n).sort_values("Kilometros", ascending=True)
+            max_km_grafico = float(grafico_ranking["Kilometros"].max()) if not grafico_ranking.empty else 0.0
+
+            fig_ranking = go.Figure(go.Bar(
+                x=grafico_ranking["Kilometros"].tolist(),
+                y=grafico_ranking["placa"].astype(str).tolist(),
+                orientation="h",
+                text=[f"{v:,.0f} km" for v in grafico_ranking["Kilometros"]],
+                textposition="outside",
+                cliponaxis=False,
+                customdata=grafico_ranking[["Registros", "Dias_trabajados"]].to_numpy(),
+                hovertemplate=(
+                    "Placa: %{y}<br>Kilómetros: %{x:,.0f}"
+                    "<br>Registros: %{customdata[0]}"
+                    "<br>Días trabajados: %{customdata[1]}<extra></extra>"
+                ),
+                marker_color="#79bef0",
+                width=0.75,
+            ))
+            fig_ranking.update_layout(
+                title=f"Top {top_n} placas con más kilómetros recorridos",
+                height=max(420, 26 * len(grafico_ranking) + 130),
+                margin=dict(l=95, r=110, t=65, b=55),
+                autosize=True,
+                showlegend=False,
+                dragmode=False,
+                uirevision="ranking-km-supabase-v1",
+                bargap=0.20,
+                uniformtext_mode="show",
+            )
+            fig_ranking.update_xaxes(
+                title="Kilómetros recorridos",
+                range=[0, max_km_grafico * 1.22 if max_km_grafico > 0 else 1],
+                autorange=False,
+                fixedrange=True,
+                automargin=True,
+                rangemode="tozero",
+            )
+            fig_ranking.update_yaxes(title=None, fixedrange=True, automargin=True, type="category")
+            st.plotly_chart(
+                fig_ranking,
+                use_container_width=True,
+                key="grafico_ranking_placas_supabase",
+                config={"displayModeBar": False, "scrollZoom": False, "responsive": True},
+            )
+        else:
+            st.info("No hay recorridos completados con kilometraje válido para elaborar el ranking.")
+
+        st.divider()
+        st.subheader("Filtros para seleccionar recorridos que deseas editar")
         f1, f2, f3, f4 = st.columns([1.2, 1, 1, 1])
         search = f1.text_input("Buscar correlativo, placa o técnico", placeholder="Placa / nombre / ID")
         states = sorted([x for x in df0["estado"].dropna().unique().tolist()])
@@ -364,6 +458,7 @@ elif page == "Recorridos":
         d1, d2 = st.columns(2)
         date_from = d1.date_input("Desde", value=min_date)
         date_to = d2.date_input("Hasta", value=max_date)
+
         filtered = df0.copy()
         parsed_dates = pd.to_datetime(filtered["fecha"], errors="coerce").dt.date
         filtered = filtered[(parsed_dates >= date_from) & (parsed_dates <= date_to)]
@@ -384,21 +479,16 @@ elif page == "Recorridos":
             filtered = filtered[(filtered["estado"] == "completado") & (~filtered["exportado_controlperdidas"].fillna(False))]
         elif export_filter == "Exportado":
             filtered = filtered[filtered["exportado_controlperdidas"].fillna(False)]
-        display_cols = ["fecha", "placa", "nom_personal", "unidad_negocio", "km_inicial", "km_final", "total_recorrido", "estado", "exportado_controlperdidas"]
-        st.caption(f"{len(filtered):,} registros encontrados")
-        st.dataframe(
-            filtered[display_cols].rename(columns={
-                "fecha":"Fecha","placa":"Placa","nom_personal":"Técnico","unidad_negocio":"UUNN",
-                "km_inicial":"KM inicial","km_final":"KM final","total_recorrido":"Total recorrido",
-                "estado":"Estado","exportado_controlperdidas":"Exportado",
-            }),
-            use_container_width=True, hide_index=True
-        )
+
+        st.caption(f"{len(filtered):,} registros encontrados para edición.")
         csv_buffer = io.BytesIO()
         filtered.to_excel(csv_buffer, index=False, engine="openpyxl")
-        st.download_button("⬇️ Exportar resultados a Excel", csv_buffer.getvalue(),
-                           file_name=f"KM_GLOBALMICHA_recorridos_{date.today().isoformat()}.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        st.download_button(
+            "⬇️ Exportar resultados a Excel",
+            csv_buffer.getvalue(),
+            file_name=f"KM_GLOBALMICHA_recorridos_{date.today().isoformat()}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
         st.divider()
         st.subheader("Seleccionar recorrido para editar")
         st.caption("Marca la casilla de un solo registro. Las fotografías se muestran únicamente en el formulario de edición, sin duplicarlas en la parte superior.")
