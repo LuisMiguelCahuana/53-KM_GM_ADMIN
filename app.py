@@ -1147,6 +1147,7 @@ elif page == "Importar / Exportar":
     month = c2.selectbox("Mes", list(range(1, 13)), index=date.today().month-1, format_func=lambda m: ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"][m-1])
     selection = f"{year:04d}-{month:02d}"
     if st.button("Preparar CSV del mes", type="primary"):
+        st.session_state.pop("monthly_km_csv", None)
         import unicodedata
         import uuid
         from urllib.parse import urlparse
@@ -1198,11 +1199,11 @@ elif page == "Importar / Exportar":
                 credentials = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
                 book = gspread.authorize(credentials).open_by_key("1xhimNssLjBwgaT77gS0edeHA4QJntY-ueYcQs0UVBU0")
                 source = book.worksheet("ControlPerdidas")
-                dates = source.col_values(1)
+                dates = source.col_values(1, value_render_option="UNFORMATTED_VALUE")
                 selected_rows = []
                 for rn, value in enumerate(dates[1:], 2):
                     try:
-                        if cell_date({"formattedValue": value}).startswith(selection):
+                        if cell_date({"effectiveValue": {"numberValue": value}} if isinstance(value, (int, float)) else {"formattedValue": value}).startswith(selection):
                             selected_rows.append(rn)
                     except ValueError:
                         continue
@@ -1233,12 +1234,12 @@ elif page == "Importar / Exportar":
                 marker_pattern = r"\[KMOP:([0-9a-fA-F-]{36}):(start|finish)\]"
                 def marker_ids(value):
                     return {str(uuid.UUID(m[0])) for m in re.findall(marker_pattern, str(value or ""))}
-                def natural(r):
-                    return (str(r.get("fecha")), normalize_plate(r.get("placa")), optional_float(r.get("km_inicial")))
                 payloads = []
                 errors = []
-                known = set()
-                keys = set()
+                existing = fetch_all("recorridos", "id,clave_idempotencia", order="id", desc=False)
+                known = {str(r[k]).strip().lower() for r in existing for k in ("id", "clave_idempotencia") if r.get(k)}
+                skipped = 0
+                csv_fields = ["id", "clave_idempotencia", "fecha", "placa", "km_inicial", "km_final", "nom_personal", "celular", "cuadrilla", "item", "unidad_negocio", "servicio_electrico", "ceco", "foto_km_inicial_url", "foto_km_final_url", "ubicacion_inicial", "ubicacion_final", "observacion", "marcador_sincronizacion", "comb_gln", "lubr_gl_ns", "descripcion_actividad", "contrato", "exportado_controlperdidas"]
                 for rownum, row in zip(row_numbers[1:], grid[1:]):
                     cells = row.get("values", [])
                     cells = (cells + [{}] * 22)[:22]
@@ -1250,14 +1251,15 @@ elif page == "Importar / Exportar":
                         if len(ids) != 1:
                             raise ValueError("Marcador KMOP ausente o ambiguo")
                         rid = next(iter(ids))
-                        ki, kf = cell_number(cells[2], True), cell_number(cells[3], True)
-                        if ki is None or ki <= 0 or (kf not in (None, 0) and kf < ki):
+                        ki, kf = cell_number(cells[2]), cell_number(cells[3])
+                        if ki is None or (kf is not None and kf < ki):
                             raise ValueError("Kilometrajes inválidos")
-                        completed = kf is not None and kf > 0
-                        payload = {"id": rid, "clave_idempotencia": rid, "fecha": cell_date(cells[0]), "placa": cell_text(cells[1]).upper(), "km_inicial": ki, "km_final": kf or 0, "estado": "completado" if completed else "pendiente", "marcador_sincronizacion": marker, "exportado_controlperdidas": True}
+                        completed = kf is not None
+                        payload = {"id": rid, "clave_idempotencia": rid, "fecha": cell_date(cells[0]), "placa": cell_text(cells[1]).upper(), "km_inicial": ki, "km_final": kf, "marcador_sincronizacion": marker, "exportado_controlperdidas": True}
                         if not payload["placa"]:
                             raise ValueError("Placa vacía")
-                        if rid in known or natural(payload) in keys:
+                        if rid in known:
+                            skipped += 1
                             continue
                         for idx, field in {5:"nom_personal",6:"celular",7:"cuadrilla",8:"item",9:"unidad_negocio",10:"servicio_electrico",11:"ceco",16:"observacion",20:"descripcion_actividad",21:"contrato"}.items():
                             payload[field] = cell_text(cells[idx])
@@ -1266,18 +1268,17 @@ elif page == "Importar / Exportar":
                         payload["comb_gln"] = cell_number(cells[18])
                         payload["lubr_gl_ns"] = cell_number(cells[19])
                         total = cell_number(cells[4])
-                        if completed and total is not None and total != kf - ki:
+                        if completed and total is not None and abs(total - (kf - ki)) > 0.000001:
                             raise ValueError("Total recorrido no coincide con KM final menos KM inicial")
                         # No enviar total_recorrido: puede ser una columna generada en Supabase.
                         if not payload["fecha"].startswith(selection):
                             continue
                         payloads.append(clean_json_value(payload))
                         known.add(rid)
-                        keys.add(natural(payload))
                     except Exception as exc:
                         errors.append({"Fila": rownum, "Motivo": str(exc)[:500]})
-                st.session_state["monthly_km_csv"] = (selection, pd.DataFrame(payloads).to_csv(index=False).encode("utf-8"), len(payloads))
-                st.success(f"CSV preparado: {len(payloads)} registros; {len(errors)} filas con errores.")
+                st.session_state["monthly_km_csv"] = (selection, pd.DataFrame(payloads, columns=csv_fields, dtype=object).to_csv(index=False, na_rep="").encode("utf-8"), len(payloads))
+                st.success(f"CSV preparado: {len(payloads)} registros; {len(errors)} filas con errores; {skipped} duplicados omitidos.")
                 if errors:
                     st.dataframe(pd.DataFrame(errors), use_container_width=True)
         except ImportError:
@@ -1288,5 +1289,5 @@ elif page == "Importar / Exportar":
     prepared = st.session_state.get("monthly_km_csv")
     if prepared and prepared[0] == selection and prepared[2]:
         st.download_button("Descargar CSV para Supabase", prepared[1], file_name=f"recorridos_{selection}.csv", mime="text/csv")
-        st.caption("CSV con nombres de columnas de recorridos. No incluye total_recorrido porque puede ser generado por Supabase. La descarga no modifica la base de datos.")
-    st.info("Antes de importar manualmente en Supabase, verifica que los UUID no existan. La importación CSV nativa puede rechazar duplicados; no sobrescribas registros existentes.")
+        st.caption("CSV con nombres de columnas de recorridos. No incluye total_recorrido ni estado (generados en el esquema inicial). La descarga no modifica la base de datos.")
+    st.info("Se excluyen IDs y claves de idempotencia existentes al preparar el CSV. Verifica que el esquema activo genere estado y total_recorrido y que no se hayan añadido registros coincidentes después de la descarga.")
