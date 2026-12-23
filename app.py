@@ -272,7 +272,7 @@ with st.sidebar:
     st.caption(st.session_state.get("email", ""))
     page = st.radio(
         "Módulos",
-        ["Dashboard", "Recorridos", "Vehículos sin reporte", "Vehículos", "Asignaciones", "Auditoría"],
+        ["Dashboard", "Recorridos", "Vehículos sin reporte", "Vehículos", "Asignaciones", "Auditoría", "Importar / Exportar"],
         label_visibility="collapsed",
     )
     st.divider()
@@ -1045,3 +1045,75 @@ elif page == "Auditoría":
             st.download_button("Exportar auditoría", buff.getvalue(), "KM_GLOBALMICHA_auditoria.xlsx")
     except Exception:
         st.warning("La tabla de auditoría todavía no está creada. Aplica `sql/001_auditoria_admin.sql` en Supabase SQL Editor.")
+
+# ---------------------------------------------------------------------
+# Importar / Exportar — Historial_KM
+# ---------------------------------------------------------------------
+elif page == "Importar / Exportar":
+    st.subheader("Exportación de kilometrajes")
+    st.caption("Destino: Google Sheets · Historial_KM. Solo recorridos completados.")
+    st.link_button("Abrir Historial_KM", "https://docs.google.com/spreadsheets/d/1xhimNssLjBwgaT77gS0edeHA4QJntY-ueYcQs0UVBU0/edit?gid=271876701#gid=271876701")
+    headers = ["Fecha", "Placa", "Km Inicial", "Km Final", "Tot Recorrido", "Nom Personal", "Celular", "Cuadrilla", "Item", "Contrato", "Unidad Negocio", "Servicio Electrico", "CECO", "Foto KM Inicial", "Foto KM Final", "Ubicacion Inicial", "Ubicacion Final", "Observacion", "COMB. GLN", "LUBR. GLNS", "Descripcion Actividad"]
+    fields = ["fecha", "placa", "km_inicial", "km_final", "total_recorrido", "nom_personal", "celular", "cuadrilla", "item", "contrato", "unidad_negocio", "servicio_electrico", "ceco", "foto_km_inicial_url", "foto_km_final_url", "ubicacion_inicial", "ubicacion_final", "observacion", "comb_gln", "lubr_gl_ns", "descripcion_actividad"]
+    try:
+        records = fetch_all("recorridos", ",".join(["id", "exportado_controlperdidas"] + fields), filters=[("eq", ("estado", "completado"))], order="id", desc=False)
+        st.metric("Recorridos completados", len(records))
+        st.caption("Se usa una columna técnica V (ID Supabase) para identificar cada recorrido y evitar duplicados al repetir la exportación. No se modifica el indicador de exportación a ControlPerdidas, que corresponde a otro destino.")
+        if st.button("Exportar KM completados", type="primary", disabled=not records):
+            import json
+            import unicodedata
+            import gspread
+            from google.oauth2.service_account import Credentials
+            def norm_header(v):
+                return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", str(v)).encode("ascii", "ignore").decode().lower())
+            def sheet_value(v):
+                if v is None:
+                    return ""
+                if isinstance(v, (dict, list)):
+                    return json.dumps(v, ensure_ascii=False, sort_keys=True)
+                return v if isinstance(v, (str, int, float, bool)) else str(v)
+            with st.spinner("Exportando a Historial_KM..."):
+                creds = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=["https://www.googleapis.com/auth/spreadsheets"])
+                ws = gspread.authorize(creds).open_by_key("1xhimNssLjBwgaT77gS0edeHA4QJntY-ueYcQs0UVBU0").worksheet("Historial_KM")
+                if ws.id != 271876701:
+                    raise RuntimeError("El identificador de la hoja no coincide con Historial_KM.")
+                existing = ws.get_all_values()
+                if not existing or [norm_header(x) for x in existing[0][:21]] != [norm_header(x) for x in headers]:
+                    raise RuntimeError("Los encabezados A:U no coinciden. No se escribió ningún registro.")
+                if any(any(str(x).strip() for x in row[22:]) for row in existing):
+                    raise RuntimeError("Hay datos después de la columna V. Revisa la estructura antes de exportar.")
+                if any(len(row) > 21 and row[21] for row in existing) and (len(existing[0]) < 22 or existing[0][21] != "ID Supabase"):
+                    raise RuntimeError("La columna V ya está ocupada.")
+                if any(any(row[:21]) and (len(row) < 22 or not row[21]) for row in existing[1:]):
+                    raise RuntimeError("Existen filas históricas sin ID Supabase. No se exportó para evitar duplicados; primero deben conciliarse.")
+                if ws.col_count < 22:
+                    ws.add_cols(22 - ws.col_count)
+                ws.update_acell("V1", "ID Supabase")
+                by_id = {}
+                for i, row in enumerate(existing[1:], 2):
+                    if len(row) > 21 and row[21]:
+                        if row[21] in by_id:
+                            raise RuntimeError("Existen IDs duplicados en Historial_KM.")
+                        by_id[row[21]] = i
+                new_rows = []
+                updates = []
+                for record in records:
+                    rid = str(record["id"])
+                    values = [sheet_value(record.get(f)) for f in fields] + [rid]
+                    if rid in by_id:
+                        i = by_id[rid]
+                        updates.append({"range": f"A{i}:V{i}", "values": [values]})
+                    else:
+                        new_rows.append(values)
+                for start in range(0, len(updates), 200):
+                    ws.batch_update(updates[start:start+200], value_input_option="RAW")
+                for start in range(0, len(new_rows), 200):
+                    ws.append_rows(new_rows[start:start+200], value_input_option="RAW", table_range="A1:V1")
+                confirmed = set(ws.col_values(22)[1:])
+                if not all(str(r["id"]) in confirmed for r in records):
+                    raise RuntimeError("No se pudo confirmar la presencia de todos los IDs. Revisa la hoja y vuelve a intentar.")
+            st.success(f"Exportación confirmada: {len(new_rows)} nuevos y {len(updates)} actualizados.")
+    except ImportError:
+        st.error("Agrega gspread y google-auth al requirements.txt y vuelve a desplegar.")
+    except Exception as exc:
+        st.error(f"No se completó la exportación: {exc}")
