@@ -1137,3 +1137,132 @@ elif page == "Importar / Exportar":
         st.error("Agrega gspread y google-auth al requirements.txt y vuelve a desplegar.")
     except Exception as exc:
         st.error(f"No se completó la exportación: {exc}")
+
+    st.divider()
+    st.subheader("Importación de kilometrajes")
+    st.caption("Origen: Google Sheets · ControlPerdidas → Supabase · recorridos. Solo se insertan registros nuevos; no se sobrescriben recorridos existentes.")
+    st.link_button("Abrir ControlPerdidas", "https://docs.google.com/spreadsheets/d/1xhimNssLjBwgaT77gS0edeHA4QJntY-ueYcQs0UVBU0/edit")
+    if st.button("Importar KM desde ControlPerdidas", type="primary"):
+        import unicodedata
+        import uuid
+        from urllib.parse import urlparse
+        from datetime import timezone, timedelta
+        try:
+            import gspread
+            from google.oauth2.service_account import Credentials
+            def import_norm(v):
+                return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKD", str(v or "")).encode("ascii", "ignore").decode().lower())
+            def cell_text(cell):
+                return str(cell.get("formattedValue", "")).strip()
+            def cell_link(cell):
+                link = cell.get("hyperlink")
+                if not link:
+                    links = {r.get("format", {}).get("link", {}).get("uri") for r in cell.get("textFormatRuns", [])}
+                    links.discard(None)
+                    if len(links) == 1:
+                        link = links.pop()
+                if not link:
+                    formula = cell.get("userEnteredValue", {}).get("formulaValue", "")
+                    match = re.match(r'^=HYPERLINK\(\s*"([^"]+)"', formula, re.I)
+                    link = match.group(1) if match else cell_text(cell)
+                if not link:
+                    return None
+                if urlparse(link).scheme not in ("http", "https") or not urlparse(link).netloc:
+                    raise ValueError("Enlace de foto o ubicación no recuperable")
+                return link
+            def cell_number(cell, integer=False):
+                raw = cell.get("effectiveValue", {}).get("numberValue")
+                if raw is None:
+                    raw = cell_text(cell)
+                    if not raw:
+                        return None
+                n = Decimal(str(raw))
+                if not n.is_finite() or n < 0 or (integer and n != n.to_integral_value()):
+                    raise ValueError("Valor numérico inválido")
+                return int(n) if integer else float(n)
+            def cell_date(cell):
+                raw = cell.get("effectiveValue", {}).get("numberValue")
+                if raw is not None:
+                    return (date(1899, 12, 30) + timedelta(days=int(raw))).isoformat()
+                for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%Y/%m/%d"):
+                    try:
+                        return datetime.strptime(cell_text(cell), fmt).date().isoformat()
+                    except ValueError:
+                        pass
+                raise ValueError("Fecha inválida")
+            with st.spinner("Leyendo ControlPerdidas y verificando duplicados..."):
+                credentials = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
+                book = gspread.authorize(credentials).open_by_key("1xhimNssLjBwgaT77gS0edeHA4QJntY-ueYcQs0UVBU0")
+                source = book.worksheet("ControlPerdidas")
+                # GridData conserva los hipervínculos reales, incluso si la celda muestra «Ver foto».
+                meta = book.fetch_sheet_metadata(params={"ranges": ["'ControlPerdidas'!A:V"], "includeGridData": "true", "fields": "sheets(properties(sheetId,title),data(startRow,rowData(values(formattedValue,effectiveValue,userEnteredValue,hyperlink,textFormatRuns))))"})
+                grid = meta["sheets"][0]["data"][0].get("rowData", [])
+                if not grid:
+                    raise ValueError("La hoja está vacía")
+                expected = ["Fecha", "Placa", "Km Inicial", "Km Final", "Tot Recorrido", "Nom Personal", "Celular", "Cuadrilla", "Item", "Unidad Negocio", "Servicio Electrico", "CECO", "Foto KM Inicial", "Foto KM Final", "Ubicacion Inicial", "Ubicacion Final", "Observacion", "Marcador interno de sincronización", "COMB. GLN", "LUBR. GLNS", "Descripcion Actividad", "Contrato"]
+                head = grid[0].get("values", [])
+                for i, name in enumerate(expected):
+                    found = cell_text(head[i]) if i < len(head) else ""
+                    accepted = {import_norm(name)}
+                    if i == 2: accepted.add("kmincial")
+                    if import_norm(found) not in accepted:
+                        raise ValueError(f"Columna {chr(65+i)}: esperado {name}, encontrado {found}. No se importó ningún registro.")
+                existing = fetch_all("recorridos", "id,clave_idempotencia,marcador_sincronizacion,fecha,placa,km_inicial,km_final", order="id", desc=False)
+                marker_pattern = r"\[KMOP:([0-9a-fA-F-]{36}):(start|finish)\]"
+                def marker_ids(value):
+                    return {str(uuid.UUID(m[0])) for m in re.findall(marker_pattern, str(value or ""))}
+                def natural(r):
+                    return (str(r.get("fecha")), normalize_plate(r.get("placa")), optional_float(r.get("km_inicial")))
+                known = set()
+                keys = set()
+                for r in existing:
+                    known.update(str(r.get(k) or "").lower() for k in ("id", "clave_idempotencia"))
+                    known.update(marker_ids(r.get("marcador_sincronizacion")))
+                    keys.add(natural(r))
+                inserted = skipped = 0
+                errors = []
+                for rownum, row in enumerate(grid[1:], 2):
+                    cells = row.get("values", [])
+                    cells = (cells + [{}] * 22)[:22]
+                    if not any(cell_text(c) for c in cells):
+                        continue
+                    try:
+                        marker = cell_text(cells[17])
+                        ids = marker_ids(marker)
+                        if len(ids) != 1:
+                            raise ValueError("Marcador KMOP ausente o ambiguo")
+                        rid = next(iter(ids))
+                        ki, kf = cell_number(cells[2], True), cell_number(cells[3], True)
+                        if ki is None or ki <= 0 or (kf not in (None, 0) and kf < ki):
+                            raise ValueError("Kilometrajes inválidos")
+                        completed = kf is not None and kf > 0
+                        payload = {"id": rid, "clave_idempotencia": rid, "fecha": cell_date(cells[0]), "placa": cell_text(cells[1]).upper(), "km_inicial": ki, "km_final": kf or 0, "estado": "completado" if completed else "pendiente", "marcador_sincronizacion": marker, "exportado_controlperdidas": True}
+                        if not payload["placa"]:
+                            raise ValueError("Placa vacía")
+                        if rid in known or natural(payload) in keys:
+                            skipped += 1
+                            continue
+                        for idx, field in {5:"nom_personal",6:"celular",7:"cuadrilla",8:"item",9:"unidad_negocio",10:"servicio_electrico",11:"ceco",16:"observacion",20:"descripcion_actividad",21:"contrato"}.items():
+                            payload[field] = cell_text(cells[idx])
+                        for idx, field in {12:"foto_km_inicial_url",13:"foto_km_final_url",14:"ubicacion_inicial",15:"ubicacion_final"}.items():
+                            payload[field] = cell_link(cells[idx])
+                        payload["comb_gln"] = cell_number(cells[18])
+                        payload["lubr_gl_ns"] = cell_number(cells[19])
+                        total = cell_number(cells[4])
+                        if completed and total is not None and total != kf - ki:
+                            raise ValueError("Total recorrido no coincide con KM final menos KM inicial")
+                        # No enviar total_recorrido: puede ser una columna generada en Supabase.
+                        db.table("recorridos").insert(clean_json_value(payload)).execute()
+                        known.add(rid)
+                        keys.add(natural(payload))
+                        inserted += 1
+                    except Exception as exc:
+                        errors.append({"Fila": rownum, "Motivo": str(exc)[:500]})
+                st.success(f"Importación: {inserted} nuevos; {skipped} existentes omitidos; {len(errors)} con errores.")
+                if errors:
+                    st.warning("Las filas con errores no se importaron. Las demás se procesaron de forma independiente.")
+                    st.dataframe(pd.DataFrame(errors), use_container_width=True)
+        except ImportError:
+            st.error("Agrega gspread y google-auth al requirements.txt.")
+        except Exception as exc:
+            st.error(f"No se completó la importación: {exc}")
