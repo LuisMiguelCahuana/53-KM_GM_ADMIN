@@ -354,102 +354,6 @@ elif page == "Recorridos":
 
         df0 = pd.DataFrame(rows)
 
-        # -------------------------------------------------------------
-        # Ranking general de placas: independiente de los filtros
-        # que se utilizarán más abajo para localizar registros a editar.
-        # -------------------------------------------------------------
-        st.subheader("🏆 Placas con más kilómetros")
-        chart_data = df0.copy()
-        chart_data["_km_inicial_num"] = pd.to_numeric(chart_data.get("km_inicial"), errors="coerce")
-        chart_data["_km_final_num"] = pd.to_numeric(chart_data.get("km_final"), errors="coerce")
-        chart_data["_km_total_num"] = pd.to_numeric(chart_data.get("total_recorrido"), errors="coerce")
-
-        # Si el total no está guardado, se calcula a partir del odómetro.
-        missing_total = (
-            chart_data["_km_total_num"].isna()
-            & chart_data["_km_inicial_num"].notna()
-            & chart_data["_km_final_num"].notna()
-        )
-        chart_data.loc[missing_total, "_km_total_num"] = (
-            chart_data.loc[missing_total, "_km_final_num"]
-            - chart_data.loc[missing_total, "_km_inicial_num"]
-        )
-
-        chart_data = chart_data[
-            chart_data["estado"].astype(str).str.lower().eq("completado")
-            & chart_data["placa"].notna()
-            & chart_data["_km_total_num"].notna()
-            & (chart_data["_km_total_num"] >= 0)
-        ].copy()
-
-        if not chart_data.empty:
-            chart_data["_fecha_chart"] = pd.to_datetime(chart_data["fecha"], errors="coerce")
-            ranking = chart_data.groupby("placa", as_index=False).agg(
-                Kilometros=("_km_total_num", "sum"),
-                Registros=("_km_total_num", "count"),
-                Dias_trabajados=("_fecha_chart", lambda values: values.dt.date.nunique()),
-            ).sort_values("Kilometros", ascending=False)
-
-            top_n = st.selectbox(
-                "Cantidad de placas en el gráfico",
-                options=[10, 15, 20, 30, 50],
-                index=2,
-                key="top_placas_km_supabase",
-            )
-            grafico_ranking = ranking.head(top_n).sort_values("Kilometros", ascending=True)
-            max_km_grafico = float(grafico_ranking["Kilometros"].max()) if not grafico_ranking.empty else 0.0
-
-            # Gráfico horizontal con HTML/CSS nativo: evita depender de Plotly
-            # y conserva la lectura visual del ranking de kilometraje.py.
-            max_km_grafico = float(grafico_ranking["Kilometros"].max()) if not grafico_ranking.empty else 0.0
-            barras_html = []
-            for _, fila in grafico_ranking.sort_values("Kilometros", ascending=False).iterrows():
-                placa = html.escape(str(fila["placa"]))
-                kilometros = float(fila["Kilometros"])
-                registros = int(fila["Registros"])
-                dias = int(fila["Dias_trabajados"])
-                porcentaje = (kilometros / max_km_grafico * 100) if max_km_grafico > 0 else 0
-                barras_html.append(
-                    f"""<div class=\"km-rank-row\" title=\"Placa: {placa} | Registros: {registros} | Días trabajados: {dias}\">
-                        <div class=\"km-rank-plate\">{placa}</div>
-                        <div class=\"km-rank-track\"><div class=\"km-rank-bar\" style=\"width:{porcentaje:.2f}%\"></div></div>
-                        <div class=\"km-rank-value\">{kilometros:,.0f} km</div>
-                    </div>"""
-                )
-
-            altura_grafico = max(300, 31 * len(barras_html) + 60)
-            # Renderizar en un componente HTML aislado. st.markdown puede interpretar
-            # HTML multilínea indentado como bloque de código en vez de dibujarlo.
-            documento_grafico = f"""<!doctype html>
-            <html lang="es">
-              <head>
-                <meta charset="utf-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1">
-                <style>
-                  * {{ box-sizing: border-box; }}
-                  html, body {{ margin: 0; padding: 0; background: transparent; font-family: Arial, sans-serif; }}
-                  .km-rank-chart {{ width: 100%; padding: 8px 8px 12px 0; }}
-                  .km-rank-title {{ font-size: 14px; font-weight: 600; margin: 0 0 16px; color: #f2f2f2; }}
-                  .km-rank-row {{ display: grid; grid-template-columns: 82px minmax(80px, 1fr) 92px; align-items: center; gap: 9px; margin: 0 0 8px; min-height: 22px; }}
-                  .km-rank-plate {{ color: #e8e8e8; font-size: 12px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-                  .km-rank-track {{ width: 100%; height: 18px; background: rgba(160,160,160,.18); border-radius: 2px; overflow: hidden; }}
-                  .km-rank-bar {{ height: 100%; background: #79bef0; border-radius: 2px; min-width: 2px; }}
-                  .km-rank-value {{ color: #e8e8e8; font-size: 12px; white-space: nowrap; }}
-                  @media (max-width: 520px) {{ .km-rank-row {{ grid-template-columns: 62px minmax(50px, 1fr) 78px; gap: 6px; }} .km-rank-value {{ font-size: 11px; }} }}
-                </style>
-              </head>
-              <body>
-                <div class="km-rank-chart">
-                  <div class="km-rank-title">Top {top_n} placas con más kilómetros recorridos</div>
-                  {''.join(barras_html)}
-                </div>
-              </body>
-            </html>"""
-            components.html(documento_grafico, height=altura_grafico, scrolling=False)
-
-        else:
-            st.info("No hay recorridos completados con kilometraje válido para elaborar el ranking.")
-
         # Los filtros se ubican inmediatamente encima de la tabla y solo
         # determinan qué recorridos aparecen para selección/edición.
         st.subheader("Seleccionar recorrido para editar")
@@ -527,6 +431,105 @@ elif page == "Recorridos":
             filtered = filtered[
                 filtered["placa"].fillna("").astype(str).str.strip() == placa_filter
             ]
+
+        # -------------------------------------------------------------
+        # Ranking de placas: responde a los filtros de Contrato y Unidad
+        # de negocio. Los filtros Placa/Desde/Hasta siguen siendo exclusivos
+        # de la tabla de edición.
+        # -------------------------------------------------------------
+        st.subheader("🏆 Placas con más kilómetros")
+        chart_data = df0.copy()
+        chart_data["_km_inicial_num"] = pd.to_numeric(chart_data.get("km_inicial"), errors="coerce")
+        chart_data["_km_final_num"] = pd.to_numeric(chart_data.get("km_final"), errors="coerce")
+        chart_data["_km_total_num"] = pd.to_numeric(chart_data.get("total_recorrido"), errors="coerce")
+
+        missing_total = (
+            chart_data["_km_total_num"].isna()
+            & chart_data["_km_inicial_num"].notna()
+            & chart_data["_km_final_num"].notna()
+        )
+        chart_data.loc[missing_total, "_km_total_num"] = (
+            chart_data.loc[missing_total, "_km_final_num"]
+            - chart_data.loc[missing_total, "_km_inicial_num"]
+        )
+
+        chart_data = chart_data[
+            chart_data["estado"].astype(str).str.lower().eq("completado")
+            & chart_data["placa"].notna()
+            & chart_data["_km_total_num"].notna()
+            & (chart_data["_km_total_num"] >= 0)
+        ].copy()
+
+        # Aplicar únicamente Contrato y Unidad de negocio al ranking.
+        if contrato_filter != "Todos":
+            chart_data = chart_data[
+                chart_data["contrato"].fillna("").astype(str).str.strip() == contrato_filter
+            ] if "contrato" in chart_data.columns else chart_data.iloc[0:0]
+        if uunn_filter != "Todas":
+            chart_data = chart_data[
+                chart_data["unidad_negocio"].fillna("").astype(str).str.strip() == uunn_filter
+            ] if "unidad_negocio" in chart_data.columns else chart_data.iloc[0:0]
+
+        if not chart_data.empty:
+            chart_data["_fecha_chart"] = pd.to_datetime(chart_data["fecha"], errors="coerce")
+            ranking = chart_data.groupby("placa", as_index=False).agg(
+                Kilometros=("_km_total_num", "sum"),
+                Registros=("_km_total_num", "count"),
+                Dias_trabajados=("_fecha_chart", lambda values: values.dt.date.nunique()),
+            ).sort_values("Kilometros", ascending=False)
+
+            top_n = st.selectbox(
+                "Cantidad de placas en el gráfico",
+                options=[10, 15, 20, 30, 50],
+                index=2,
+                key="top_placas_km_supabase",
+            )
+            grafico_ranking = ranking.head(top_n).sort_values("Kilometros", ascending=True)
+            max_km_grafico = float(grafico_ranking["Kilometros"].max()) if not grafico_ranking.empty else 0.0
+            barras_html = []
+            for _, fila in grafico_ranking.sort_values("Kilometros", ascending=False).iterrows():
+                placa = html.escape(str(fila["placa"]))
+                kilometros = float(fila["Kilometros"])
+                registros = int(fila["Registros"])
+                dias = int(fila["Dias_trabajados"])
+                porcentaje = (kilometros / max_km_grafico * 100) if max_km_grafico > 0 else 0
+                barras_html.append(
+                    f"""<div class=\"km-rank-row\" title=\"Placa: {placa} | Registros: {registros} | Días trabajados: {dias}\">
+                        <div class=\"km-rank-plate\">{placa}</div>
+                        <div class=\"km-rank-track\"><div class=\"km-rank-bar\" style=\"width:{porcentaje:.2f}%\"></div></div>
+                        <div class=\"km-rank-value\">{kilometros:,.0f} km</div>
+                    </div>"""
+                )
+
+            altura_grafico = max(300, 31 * len(barras_html) + 60)
+            documento_grafico = f"""<!doctype html>
+            <html lang=\"es\">
+              <head>
+                <meta charset=\"utf-8\">
+                <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+                <style>
+                  * {{ box-sizing: border-box; }}
+                  html, body {{ margin: 0; padding: 0; background: transparent; font-family: Arial, sans-serif; }}
+                  .km-rank-chart {{ width: 100%; padding: 8px 8px 12px 0; }}
+                  .km-rank-title {{ font-size: 14px; font-weight: 600; margin: 0 0 16px; color: #f2f2f2; }}
+                  .km-rank-row {{ display: grid; grid-template-columns: 82px minmax(80px, 1fr) 92px; align-items: center; gap: 9px; margin: 0 0 8px; min-height: 22px; }}
+                  .km-rank-plate {{ color: #e8e8e8; font-size: 12px; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+                  .km-rank-track {{ width: 100%; height: 18px; background: rgba(160,160,160,.18); border-radius: 2px; overflow: hidden; }}
+                  .km-rank-bar {{ height: 100%; background: #79bef0; border-radius: 2px; min-width: 2px; }}
+                  .km-rank-value {{ color: #e8e8e8; font-size: 12px; white-space: nowrap; }}
+                  @media (max-width: 520px) {{ .km-rank-row {{ grid-template-columns: 62px minmax(50px, 1fr) 78px; gap: 6px; }} .km-rank-value {{ font-size: 11px; }} }}
+                </style>
+              </head>
+              <body>
+                <div class=\"km-rank-chart\">
+                  <div class=\"km-rank-title\">Top {top_n} placas con más kilómetros recorridos</div>
+                  {''.join(barras_html)}
+                </div>
+              </body>
+            </html>"""
+            components.html(documento_grafico, height=altura_grafico, scrolling=False)
+        else:
+            st.info("No hay recorridos completados con kilometraje válido para el contrato y unidad de negocio seleccionados.")
 
         st.caption(f"{len(filtered):,} registros encontrados para edición.")
         st.caption("Marca la casilla de un solo registro. Las fotografías se muestran únicamente en el formulario de edición.")
