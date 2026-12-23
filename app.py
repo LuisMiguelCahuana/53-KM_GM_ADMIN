@@ -1078,8 +1078,28 @@ elif page == "Importar / Exportar":
                 if ws.id != 271876701:
                     raise RuntimeError("El identificador de la hoja no coincide con Historial_KM.")
                 existing = ws.get_all_values()
-                if not existing or [norm_header(x) for x in existing[0][:21]] != [norm_header(x) for x in headers]:
-                    raise RuntimeError("Los encabezados A:U no coinciden. No se escribió ningún registro.")
+                # Aceptar variantes conocidas, sin permitir columnas intercambiadas.
+                aliases = {
+                    "kminicial": {"kmincial", "kilometrajeinicial", "kilometroinicial"},
+                    "kmfinal": {"kilometrajefinal", "kilometrofinal"},
+                    "totrecorrido": {"totalrecorrido", "kmrecorridos"},
+                    "nompersonal": {"nombrepersonal", "nombrespersonal", "nombredelpersonal"},
+                    "unidadnegocio": {"unidaddenegocio", "uunn"},
+                    "servicioelectrico": {"servicioelectricidad"},
+                    "observacion": {"observaciones"},
+                    "combgln": {"combglns", "combustiblegln", "combustibleglns"},
+                    "lubrglns": {"lubrgln", "lubricanteglns", "lubricantegln"},
+                    "descripcionactividad": {"descripciondelaactividad", "descripciondeactividad"},
+                }
+                actual = existing[0] if existing else []
+                differences = []
+                for i, expected in enumerate(headers):
+                    found = actual[i] if i < len(actual) else ""
+                    key = norm_header(expected)
+                    if norm_header(found) not in ({key} | aliases.get(key, set())):
+                        differences.append(f"{chr(65+i)}: esperado {expected!r}, encontrado {found!r}")
+                if differences:
+                    raise RuntimeError("Encabezados incompatibles; no se escribió ningún registro. " + " | ".join(differences))
                 if any(any(str(x).strip() for x in row[22:]) for row in existing):
                     raise RuntimeError("Hay datos después de la columna V. Revisa la estructura antes de exportar.")
                 if any(len(row) > 21 and row[21] for row in existing) and (len(existing[0]) < 22 or existing[0][21] != "ID Supabase"):
