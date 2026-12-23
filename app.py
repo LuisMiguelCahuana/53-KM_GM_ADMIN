@@ -1142,7 +1142,11 @@ elif page == "Importar / Exportar":
     st.subheader("Importación de kilometrajes")
     st.caption("Origen: Google Sheets · ControlPerdidas → Supabase · recorridos. Solo se insertan registros nuevos; no se sobrescriben recorridos existentes.")
     st.link_button("Abrir ControlPerdidas", "https://docs.google.com/spreadsheets/d/1xhimNssLjBwgaT77gS0edeHA4QJntY-ueYcQs0UVBU0/edit")
-    if st.button("Importar KM desde ControlPerdidas", type="primary"):
+    c1, c2 = st.columns(2)
+    year = c1.number_input("Año", min_value=2000, max_value=2100, value=date.today().year, step=1)
+    month = c2.selectbox("Mes", list(range(1, 13)), index=date.today().month-1, format_func=lambda m: ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"][m-1])
+    selection = f"{year:04d}-{month:02d}"
+    if st.button("Preparar CSV del mes", type="primary"):
         import unicodedata
         import uuid
         from urllib.parse import urlparse
@@ -1190,13 +1194,32 @@ elif page == "Importar / Exportar":
                     except ValueError:
                         pass
                 raise ValueError("Fecha inválida")
-            with st.spinner("Leyendo ControlPerdidas y verificando duplicados..."):
+            with st.spinner("Preparando registros del mes seleccionado..."):
                 credentials = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=["https://www.googleapis.com/auth/spreadsheets.readonly"])
                 book = gspread.authorize(credentials).open_by_key("1xhimNssLjBwgaT77gS0edeHA4QJntY-ueYcQs0UVBU0")
                 source = book.worksheet("ControlPerdidas")
-                # GridData conserva los hipervínculos reales, incluso si la celda muestra «Ver foto».
-                meta = book.fetch_sheet_metadata(params={"ranges": ["'ControlPerdidas'!A:V"], "includeGridData": "true", "fields": "sheets(properties(sheetId,title),data(startRow,rowData(values(formattedValue,effectiveValue,userEnteredValue,hyperlink,textFormatRuns))))"})
-                grid = meta["sheets"][0]["data"][0].get("rowData", [])
+                dates = source.col_values(1)
+                selected_rows = []
+                for rn, value in enumerate(dates[1:], 2):
+                    try:
+                        if cell_date({"formattedValue": value}).startswith(selection):
+                            selected_rows.append(rn)
+                    except ValueError:
+                        continue
+                ranges = [(1, 1)]
+                for rn in selected_rows:
+                    if len(ranges) > 1 and rn == ranges[-1][1] + 1:
+                        ranges[-1] = (ranges[-1][0], rn)
+                    else:
+                        ranges.append((rn, rn))
+                grid = []
+                row_numbers = []
+                for offset in range(0, len(ranges), 50):
+                    meta = book.fetch_sheet_metadata(params={"ranges": [f"'ControlPerdidas'!A{x}:V{y}" for x,y in ranges[offset:offset+50]], "includeGridData": "true", "fields": "sheets(data(startRow,rowData(values(formattedValue,effectiveValue,userEnteredValue,hyperlink,textFormatRuns))))"})
+                    for block in meta["sheets"][0].get("data", []):
+                        for j, row in enumerate(block.get("rowData", [])):
+                            grid.append(row)
+                            row_numbers.append(block.get("startRow", 0)+j+1)
                 if not grid:
                     raise ValueError("La hoja está vacía")
                 expected = ["Fecha", "Placa", "Km Inicial", "Km Final", "Tot Recorrido", "Nom Personal", "Celular", "Cuadrilla", "Item", "Unidad Negocio", "Servicio Electrico", "CECO", "Foto KM Inicial", "Foto KM Final", "Ubicacion Inicial", "Ubicacion Final", "Observacion", "Marcador interno de sincronización", "COMB. GLN", "LUBR. GLNS", "Descripcion Actividad", "Contrato"]
@@ -1207,21 +1230,16 @@ elif page == "Importar / Exportar":
                     if i == 2: accepted.add("kmincial")
                     if import_norm(found) not in accepted:
                         raise ValueError(f"Columna {chr(65+i)}: esperado {name}, encontrado {found}. No se importó ningún registro.")
-                existing = fetch_all("recorridos", "id,clave_idempotencia,marcador_sincronizacion,fecha,placa,km_inicial,km_final", order="id", desc=False)
                 marker_pattern = r"\[KMOP:([0-9a-fA-F-]{36}):(start|finish)\]"
                 def marker_ids(value):
                     return {str(uuid.UUID(m[0])) for m in re.findall(marker_pattern, str(value or ""))}
                 def natural(r):
                     return (str(r.get("fecha")), normalize_plate(r.get("placa")), optional_float(r.get("km_inicial")))
+                payloads = []
+                errors = []
                 known = set()
                 keys = set()
-                for r in existing:
-                    known.update(str(r.get(k) or "").lower() for k in ("id", "clave_idempotencia"))
-                    known.update(marker_ids(r.get("marcador_sincronizacion")))
-                    keys.add(natural(r))
-                inserted = skipped = 0
-                errors = []
-                for rownum, row in enumerate(grid[1:], 2):
+                for rownum, row in zip(row_numbers[1:], grid[1:]):
                     cells = row.get("values", [])
                     cells = (cells + [{}] * 22)[:22]
                     if not any(cell_text(c) for c in cells):
@@ -1240,7 +1258,6 @@ elif page == "Importar / Exportar":
                         if not payload["placa"]:
                             raise ValueError("Placa vacía")
                         if rid in known or natural(payload) in keys:
-                            skipped += 1
                             continue
                         for idx, field in {5:"nom_personal",6:"celular",7:"cuadrilla",8:"item",9:"unidad_negocio",10:"servicio_electrico",11:"ceco",16:"observacion",20:"descripcion_actividad",21:"contrato"}.items():
                             payload[field] = cell_text(cells[idx])
@@ -1252,17 +1269,24 @@ elif page == "Importar / Exportar":
                         if completed and total is not None and total != kf - ki:
                             raise ValueError("Total recorrido no coincide con KM final menos KM inicial")
                         # No enviar total_recorrido: puede ser una columna generada en Supabase.
-                        db.table("recorridos").insert(clean_json_value(payload)).execute()
+                        if not payload["fecha"].startswith(selection):
+                            continue
+                        payloads.append(clean_json_value(payload))
                         known.add(rid)
                         keys.add(natural(payload))
-                        inserted += 1
                     except Exception as exc:
                         errors.append({"Fila": rownum, "Motivo": str(exc)[:500]})
-                st.success(f"Importación: {inserted} nuevos; {skipped} existentes omitidos; {len(errors)} con errores.")
+                st.session_state["monthly_km_csv"] = (selection, pd.DataFrame(payloads).to_csv(index=False).encode("utf-8"), len(payloads))
+                st.success(f"CSV preparado: {len(payloads)} registros; {len(errors)} filas con errores.")
                 if errors:
-                    st.warning("Las filas con errores no se importaron. Las demás se procesaron de forma independiente.")
                     st.dataframe(pd.DataFrame(errors), use_container_width=True)
         except ImportError:
             st.error("Agrega gspread y google-auth al requirements.txt.")
         except Exception as exc:
-            st.error(f"No se completó la importación: {exc}")
+            st.error(f"No se pudo preparar el CSV: {exc}")
+
+    prepared = st.session_state.get("monthly_km_csv")
+    if prepared and prepared[0] == selection and prepared[2]:
+        st.download_button("Descargar CSV para Supabase", prepared[1], file_name=f"recorridos_{selection}.csv", mime="text/csv")
+        st.caption("CSV con nombres de columnas de recorridos. No incluye total_recorrido porque puede ser generado por Supabase. La descarga no modifica la base de datos.")
+    st.info("Antes de importar manualmente en Supabase, verifica que los UUID no existan. La importación CSV nativa puede rechazar duplicados; no sobrescribas registros existentes.")
